@@ -206,7 +206,8 @@ function renderStrip() {
   if (working) parts.push(el('span', 'working-now', t('board.workingNow', { count: working })));
   counts.replaceChildren(...parts);
   const feed = record(page.feed), status = record(feed?.status), box = $('feed-status');
-  box.hidden = !feed && !page.feedError;
+  const oldApp = page.kitStale;
+  box.hidden = !feed && !page.feedError && !oldApp;
   if (!box.hidden) {
     const bits = [];
     if (feed) {
@@ -221,6 +222,7 @@ function renderStrip() {
       if (Number.isFinite(next)) bits.push(el('span', 'feed-bit', t('feed.next', { time: clock(next) })));
     } else box.dataset.state = 'off';
     if (page.feedError) bits.push(el('span', 'alert warn', t('feed.error')));
+    if (oldApp) bits.push(el('span', 'alert warn kit-stale', oldApp));
     box.replaceChildren(...bits);
   }
   const alerts = feedAlerts(feed);
@@ -295,14 +297,16 @@ function cardNode(card, now) {
     node = el('button', 'card');
     node.type = 'button';
     node.dataset.key = card.key;
-    const top = el('span', 'card-top'), meta = el('span', 'card-meta');
+    const top = el('span', 'card-top'), meta = el('span', 'card-meta'), end = el('span', 'card-end');
     node._refs = { key: el('span', 'card-key'), proj: el('span', 'card-proj'), title: el('span', 'card-title'),
       wait: el('span', 'card-wait'), chip: el('span', 'card-chip'), age: el('span', 'card-age'), sent: el('span', 'card-sent'),
       dot: el('span', 'status-dot'), status: el('span', 'visually-hidden') };
     const r = node._refs;
     // Spaces between the parts keep words apart in the name read from the card's text.
     top.append(r.key, ' ', r.proj);
-    meta.append(r.chip, ' ', r.age, ' ', r.sent, ' ', r.status, r.dot);
+    // The age, "answer sent" and the dot move to a second line together when the chip leaves no room.
+    end.append(r.age, ' ', r.sent, ' ', r.status, r.dot);
+    meta.append(r.chip, ' ', end);
     node.append(top, ' ', r.title, ' ', r.wait, ' ', meta);
     nodes.set(card.key, node);
   }
@@ -1040,6 +1044,7 @@ $('panel-guard-ask').addEventListener('click', () => {
 // ---------- asking the AI ----------
 const ask = createAsk({
   page, $, el, doc: document, hold, flush: key => held?.key === key ? flushHeld() : null,
+  getDetailMode: () => currentView() === 'list' ? 'plain' : detailMode,
   moveToReply(item, text) {
     if (currentView() === 'list') page.fillReply(item.id, text);
     else {

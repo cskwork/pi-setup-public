@@ -133,7 +133,14 @@ test('rust: the same requests give the same answers and leave the same files as 
       const side = sides[name], model = core.load(side.file);
       const body = make?.(model.items, item => core.itemVersion(item, model));
       const answer = await call(side.server.url, pathname, body);
-      out[name] = { status: answer.status, text: same(answer.text).replace(/"(since|beat)":"[^"]*"/g, '"$1":""') };
+      let text = same(answer.text).replace(/"(since|beat)":"[^"]*"/g, '"$1":""');
+      // The one intended difference: which server answered (the app is reinstalled for a newer kit, `serve` restarted).
+      const server = `,"server":"${name === 'rust' ? 'app' : 'serve'}"}`;
+      if (text.includes('"kit":{')) {
+        assert.ok(text.includes(server), `${name} names its server kind in kit`);
+        text = text.replace(server, ',"server":""}');
+      }
+      out[name] = { status: answer.status, text };
     }
     // A recorded fix whose program cannot start: Node throws for some codes after the write; here it is the launch's result.
     const thrown = make && out.node.status === 400 && JSON.parse(out.node.text).error.match(/^spawn (ENOEXEC|ENOTDIR)$/);
@@ -254,6 +261,28 @@ test('rust: a stale lock and the markers of dead processes are taken over', need
 });
 
 const posix = { skip: needsRust.skip || process.platform === 'win32' && 'POSIX stub scripts' };
+
+test('rust: /api/ask forwards normalized detail to ask.mjs', posix, async t => {
+  const dir = scratch(t), file = join(dir, 'todo.md'), node = join(dir, 'node');
+  writeFileSync(file, '## Open\n\n- [ ] a\n');
+  writeFileSync(node, `#!/bin/sh
+case "$1" in */ask.mjs)
+  IFS= read -r line || exit 1
+  printf '{"done":true,"input":%s}\\n' "$line"
+  exit
+esac
+exec '${process.execPath}' "$@"
+`, { mode: 0o755 });
+  const server = await startRustWeb({ file, kit, node, feed: join(dir, 'feed.json'), onUrl() {} });
+  t.after(() => server.close());
+  const question = { id: core.load(file).items[0].id, engine: 'claude', text: '무슨 일이에요?\n한 줄 더', lang: 'ko' };
+  for (const [detail, expected] of [['dev', 'dev'], ['x', 'plain'], [['dev'], 'plain'], [undefined, 'plain']]) {
+    const response = await call(server.url, '/api/ask', { ...question, detail });
+    assert.equal(response.status, 200, response.text);
+    assert.deepEqual(JSON.parse(response.text), { done: true, input: { ...question, detail: expected } });
+  }
+});
+
 for (const stream of ['stderr', 'stdout']) test(`rust: an approve child that floods ${stream} and never exits frees the list, as with the Node server`, posix, async t => {
   for (const [name, start] of [['node', startWeb], ['rust', startRustWeb]]) {
     const root = join(scratch(t), name), file = join(root, 'todo.md');

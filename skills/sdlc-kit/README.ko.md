@@ -208,6 +208,8 @@ checkout에서 커밋을 확인하고, 커밋 객체가 없으면(브랜치 삭�
 거부하고 `next`는 고칠 차례를 에이전트에게 넘깁니다. 플래그가 모두 `no`인 plan에는 필요 없고, 이
 규칙 전에 승인된 plan은 승인이 유지됩니다. Undo가 플래그를 가리키면 Shipping의
 `Policy:` 줄에 그 플래그를 지우는 후속 작업을 적습니다.
+Shipping의 선택 항목인 `Follow-ups:`에는 후속 작업의 slug를 쉼표로 구분해 적거나
+`none`을 적습니다.
 
 ## 늘 지키는 규칙
 
@@ -233,6 +235,14 @@ Build는 [ponytail](https://github.com/DietrichGebert/ponytail) 방식(가장 �
 
 `sdlc.sh status --json`은 모든 기능의 단계, 상태, 점수, 경로와 `ageDays`(첫 이벤트와 폴더를 만든 때
 중 이른 쪽부터), `lastEventAt`, `stage`, `stages`를 보여 줍니다.
+작업 자료만 있는 폴더는 `intent` / `READY`로 표시하고 `not started` 안내를
+붙입니다. `sdlc.sh new <slug>`로 시작하면 그 폴더의 파일을 보존합니다.
+
+`sdlc.sh new <slug> --from <parent>`는 진행 중이거나 보관된 기능에 후속 작업을
+연결합니다. 후속 작업의 intent에 `Follows:`를 적고, 부모의 `Source:` 값이 있으면
+복사합니다. 상태는 텍스트와 JSON으로 관계를 보여 줍니다. JSON의 `parent`는
+slug 또는 null이고, `follow_ups`에는 보관된 후속 작업의 slug도 들어갑니다.
+
 `sdlc.sh stats [--json] [--since YYYY-MM-DD]`는 열린·보관된 기능의 `events.log`(상태가 바뀔 때마다
 UTC 시각, 명령, 바뀐 뒤 단계, 결과, 내용을 한 줄씩 덧붙이는 기록)를 모아 단계·상태별 수, 단계별
 소요 시간 중앙값과 p90, 채점 횟수, plan·build 복귀, BLOCKED 이유 상위, 주별 닫힘 수를 보여 줍니다.
@@ -328,7 +338,7 @@ TUI에서는 `L`, 웹 페이지에서는 언어 메뉴로 바꾸며 다시 시�
 막힌 sdlc 항목의 **자가 조치**(앱·페이지 버튼, TUI `f`)는 `fix requested`를 남기고, 다음 `next`나 `take`가 그 막힘을 에이전트에게 한 번 넘깁니다(종료 코드 `0`, `"fix": true`). 그 뒤 풀릴 때까지는 다시 큐를 멈춥니다.
 바로 에이전트를 띄우려면 to-do 파일 옆 `todo-agent.json`에 명령을 적으세요. 예: `{"fix": ["claude", "-p", "follow {kit}/todo/AGENT.md; take {id} and clear its block"]}`. `{id}`·`{kit}`·`{project}`를 채워 프로젝트 폴더에서 분리 실행합니다.
 
-**카드에 대해 물어보기**(패널, `Q`)는 카드 한 장에 대한 대화입니다. 답변 칸과 나뉘어 있어 질문이 결정으로 기록되지 않습니다. 답은 이미 설치하고 로그인한 내 CLI(Claude Code 또는 Codex)가 하며 질문마다 바꿀 수 있습니다. 앱에는 로그인이 없고 토큰도 저장하지 않습니다. `todo-agent.json`에 `ask`를 적어야 켜집니다.
+**카드에 대해 물어보기**(패널, `Q`)는 카드 한 장에 대한 대화입니다. 답변 칸과 나뉘어 있어 질문이 결정으로 기록되지 않습니다. **개발자 상세** 탭에서 물으면 답변의 근거가 되는 클래스, SQL, 테이블, 코드 줄을 짚어 줍니다. 답은 이미 설치하고 로그인한 내 CLI(Claude Code 또는 Codex)가 하며 질문마다 바꿀 수 있습니다. 앱에는 로그인이 없고 토큰도 저장하지 않습니다. `todo-agent.json`에 `ask`를 적어야 켜집니다.
 
 ```json
 { "ask": { "engines": ["claude", { "id": "codex", "effort": "medium", "tier": "fast" }],

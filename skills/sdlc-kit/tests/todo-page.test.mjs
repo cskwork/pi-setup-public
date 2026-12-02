@@ -720,7 +720,7 @@ function boardPage(p, globals = {}) {
       addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
       documentElement: { style: rootStyle }, body: { dataset: {}, classList: { add() {}, remove() {} }, append() {} }, activeElement: null },
     matchMedia: () => ({ matches: false, addEventListener() {} }), getComputedStyle: () => ({ fontSize: '16px' }),
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, ResizeObserver: class { observe() {} },
+    localStorage: p.context.localStorage, ResizeObserver: class { observe() {} },
     screen: { availWidth: 1440, availHeight: 900, availLeft: 0, availTop: 0 }, innerWidth: 1440, innerHeight: 900,
     addEventListener(type, fn) { winListeners[type] = fn; },
     open(url, name, features) { const win = { url, name, features, closed: false, focus() {}, location: { href: url } }; opened.push(win); return win; },
@@ -737,6 +737,28 @@ function boardPage(p, globals = {}) {
   return { context, nodes, docListeners, winListeners, opened, rootStyle, key };
 }
 const boardItems = (p, list) => { p.context.boardItems = list; vm.runInContext('items = boardItems', p.context); };
+
+test('strip: an app whose server is older than the kit folder asks to be reinstalled', () => {
+  const p = page();
+  const b = boardPage(p);
+  const strip = kit => {
+    vm.runInContext(`apply(${JSON.stringify({ items: [], file: '/tmp/todo.md', ...(kit === undefined ? {} : { kit }) })})`, p.context);
+    vm.runInContext('render()', b.context);
+    const box = b.nodes.get('feed-status');
+    // A hidden box keeps its last words, as for the feed; only what shows counts. The list's header says the same.
+    const list = p.nodes.get('kit-stale');
+    assert.equal(list.hidden ? '' : list.textContent, box.hidden ? '' : box.children.at(-1).textContent);
+    return box.hidden ? [true] : [false, box.children.map(node => node.textContent)];
+  };
+  assert.deepEqual(strip({ running: '3.12.1', disk: '3.12.1' }), [true]);
+  const words = p.context.todoPage.t('kit.stale', { running: '3.12.0', disk: '3.12.1' });
+  assert.deepEqual(strip({ running: '3.12.0', disk: '3.12.1' }), [false, [words]]);
+  assert.deepEqual(strip(undefined), [false, [words]], 'a snapshot without the field keeps the last one');
+  assert.deepEqual(strip({ running: '3.12.0', disk: '' }), [true], 'an unreadable kit folder says nothing');
+  assert.deepEqual(strip(null), [true], 'an older server sends nothing to compare');
+  const restart = p.context.todoPage.t('kit.staleServe', { running: '3.12.0', disk: '3.12.1' });
+  assert.deepEqual(strip({ running: '3.12.0', disk: '3.12.1', server: 'serve' }), [false, [restart]], '`serve` is restarted, not reinstalled');
+});
 const recentAt = () => {
   const d = new Date(Date.now() - 3600_000);
   const pad = n => String(n).padStart(2, '0');
@@ -1723,7 +1745,7 @@ test('board reasoning: Uncertain renders below AI pick and Plain/Dev toggle cont
 
 // ---------- asking the AI, the undo hold and the question check ----------
 // A board whose timers are run by hand and whose /api/ask streams what the test writes.
-async function askingBoard(list, { engines = [{ id: 'claude', label: 'Claude' }, { id: 'codex', label: 'Codex' }], messages = [], failing = false } = {}) {
+async function askingBoard(list, { engines = [{ id: 'claude', label: 'Claude' }, { id: 'codex', label: 'Codex' }], messages = [], failing = false, narrow = false, storedMode } = {}) {
   const timers = new Map();
   let next = 0, push = null;
   const p = page('#t=test-token', { fetch: async (url, options) => {
@@ -1742,8 +1764,11 @@ async function askingBoard(list, { engines = [{ id: 'claude', label: 'Claude' },
   boardItems(p, list);
   const said = [];
   p.context.todoPage.announce = text => said.push(text);
-  const b = boardPage(p, { setTimeout: (fn, ms) => { timers.set(++next, { fn, ms }); return next; }, clearTimeout: id => timers.delete(id) });
-  vm.runInContext(`render(); select(cards.find(card => card.target.id === '${list[0].id}').key, false)`, b.context);
+  if (storedMode) p.context.localStorage.setItem('sdlc-todo.detailMode', storedMode);
+  const b = boardPage(p, { matchMedia: () => ({ matches: narrow, addEventListener() {} }),
+    setTimeout: (fn, ms) => { timers.set(++next, { fn, ms }); return next; }, clearTimeout: id => timers.delete(id) });
+  if (narrow) vm.runInContext('openDetail(items[0].id)', p.context);
+  else vm.runInContext(`render(); select(cards.find(card => card.target.id === '${list[0].id}').key, false)`, b.context);
   const tick = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
   await tick();
   const due = ms => { for (const [id, timer] of [...timers]) if (timer.ms === ms) { timers.delete(id); timer.fn(); } };
@@ -1811,7 +1836,7 @@ test('question check: a question in the answer box goes to the AI or, when chose
   await submit('의도가 뭔데');
   a.$('panel-guard-ask').click();
   await a.tick();
-  assert.deepEqual(a.asked(), [{ id: 'aaaaaa', engine: 'codex', text: '의도가 뭔데', lang: 'en' }]);
+  assert.deepEqual(a.asked(), [{ id: 'aaaaaa', engine: 'codex', text: '의도가 뭔데', lang: 'en', detail: 'plain' }]);
   assert.equal(a.$('panel-reply-text').value, '');
   const off = await askingBoard([askItem('aaaaaa', 'v1', '')], { engines: [] });
   typeIn(off.$('panel-reply-text'), '의도가 뭔데');
@@ -1831,9 +1856,30 @@ test('question check: a question in the answer box goes to the AI or, when chose
   assert.deepEqual([unknown.$('panel-guard').hidden, unknown.$('panel-reply-text').value, unknown.$('ask-retry').hidden], [false, '의도가 뭔데', false]);
 });
 
+test('ask: the selected tab sets the detail for each question, and list details always ask in plain words', async () => {
+  const items = [askItem('aaaaaa', 'v1', '')];
+  const board = await askingBoard(items);
+  const submit = async a => {
+    typeIn(a.$('ask-text'), '왜 그런가요?');
+    a.$('ask-form').requestSubmit();
+    await a.tick();
+    a.push('{"done":true,"message":{"text":"답"}}\n');
+    await a.tick();
+  };
+  await submit(board);
+  board.$('panel-mode-dev').click();
+  await submit(board);
+  assert.deepEqual(board.asked().map(body => body.detail), ['plain', 'dev']);
+  const storedMode = board.p.context.localStorage.getItem('sdlc-todo.detailMode');
+  assert.equal(storedMode, 'dev');
+  const list = await askingBoard(items, { narrow: true, storedMode });
+  await submit(list);
+  assert.deepEqual(list.asked().map(body => body.detail), ['plain']);
+});
+
 test('ask: steps, text and the final message show; the field and the page stay the person\'s', async () => {
   const a = await askingBoard([askItem('aaaaaa', 'v1', '')]);
-  a.$('ask-toggle').click();
+  a.$('ask-own').click();
   await a.tick();
   typeIn(a.$('ask-text'), '무슨 일인가요');
   a.$('ask-form').requestSubmit();
@@ -1885,12 +1931,10 @@ test('ask: an error and a cut stream keep the question in the field; Stop aborts
   assert.equal(a.$('ask-error').hidden, true, 'stopping is not an error');
 });
 
-test('ask: a closed section reads nothing; an open one reads the card that is stopped on', async () => {
+test('ask: the section is open until closed and reads the card that is stopped on; a closed one reads nothing', async () => {
   const a = await askingBoard(['aaaaaa', 'bbbbbb', 'cccccc'].map(id => askItem(id, 'v1', '')));
   const reads = () => a.p.requests.filter(r => r.url.startsWith('/api/ask?')).map(r => r.url.slice(-6));
-  assert.deepEqual(reads(), []);
-  a.$('ask-toggle').click();
-  await a.tick();
+  assert.deepEqual([a.$('ask-body').hidden, a.$('ask-toggle').getAttribute('aria-expanded')], [false, 'true']);
   assert.deepEqual(reads(), ['aaaaaa']);
   for (const _ of 'bca') a.b.key('j');
   a.b.key('j');
@@ -1905,11 +1949,34 @@ test('ask: a closed section reads nothing; an open one reads the card that is st
   assert.deepEqual(reads().slice(2), ['cccccc']);
 });
 
+test('ask: the own-words field is folded until asked for; Q or words in it unfold it', async () => {
+  const a = await askingBoard([askItem('aaaaaa', 'v1', ''), askItem('bbbbbb', 'v1', '')]);
+  assert.deepEqual([a.$('ask-form').hidden, a.$('ask-own').hidden, a.$('ask-own').getAttribute('aria-expanded')], [true, false, 'false']);
+  a.$('ask-own').click();
+  assert.deepEqual([a.$('ask-form').hidden, a.$('ask-own').hidden], [false, true]);
+  assert.equal(a.b.context.document.activeElement, a.$('ask-text'));
+  a.b.key('j');
+  await a.tick();
+  assert.equal(a.$('ask-form').hidden, true, 'another card starts folded');
+  a.b.key('q');
+  assert.equal(a.$('ask-form').hidden, false, 'Q opens the field to type in');
+  assert.equal(a.b.context.document.activeElement, a.$('ask-text'));
+  // A ready question that fails comes back into the field, which unfolds; focus left on the folded button follows it.
+  const f = await askingBoard([askItem('aaaaaa', 'v1', '')]);
+  assert.equal(f.$('ask-form').hidden, true);
+  const [what] = f.$('ask-named').children;
+  what.click();
+  await f.tick();
+  f.$('ask-own').focus();
+  f.push('{"error":{"code":"login","detail":""}}\n');
+  await f.tick();
+  assert.deepEqual([f.$('ask-form').hidden, f.$('ask-own').hidden, f.$('ask-text').value], [false, true, what.textContent]);
+  assert.equal(f.b.context.document.activeElement, f.$('ask-text'));
+});
+
 test('ask: New conversation waits like an answer; undo restores it, otherwise it clears', async () => {
   const messages = [{ role: 'you', text: '질문' }, { role: 'ai', engine: 'codex', text: '답', read: [], where: '', seconds: 3 }];
   const a = await askingBoard([askItem('aaaaaa', 'v1', '')], { messages });
-  a.$('ask-toggle').click();
-  await a.tick();
   a.$('ask-clear').click();
   assert.equal(a.$('ask-log').children.length, 0);
   a.$('undo-button').click();

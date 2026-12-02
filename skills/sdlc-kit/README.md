@@ -277,6 +277,8 @@ a plan with every flag `no` needs none, and a plan approved before this rule
 stays approved.
 When Undo names a flag, Shipping's `Policy:` line carries its removal
 follow-up.
+Shipping's optional `Follow-ups:` line lists comma-separated unit slugs or
+`none`.
 
 ## Rules that never relax
 
@@ -305,7 +307,16 @@ other skill is needed.
 
 `sdlc.sh status --json` lists every feature with its phase, state, score and
 route, plus `ageDays` (since the earlier of its first event and the folder's creation),
-`lastEventAt`, `stage` and `stages`. `sdlc.sh next <slug>` exits `0` ready, `10` needs a human, `20`
+`lastEventAt`, `stage` and `stages`. An artifact-only work folder shows
+`intent` / `READY` with a `not started` action. `sdlc.sh new <slug>` starts
+the feature in that folder and keeps its files.
+
+`sdlc.sh new <slug> --from <parent>` creates a follow-up to a feature in work
+or archive. Its intent records `Follows:` and the parent's `Source:` when
+present. Status shows the links in text and in JSON as `parent` (slug or
+null) and `follow_ups` (array of slugs), including archived follow-ups.
+
+`sdlc.sh next <slug>` exits `0` ready, `10` needs a human, `20`
 blocked, `30` done. The scripts record and report; they never run a model. An
 unattended run ships no further than your recorded words allow — a local
 commit unless you said more. Windows: run `sdlc.sh` in Git Bash or WSL.
@@ -404,7 +415,7 @@ On macOS, `todo/app/install-macos.sh [DIR]` builds `sdlc To-do.app` (name: `SDLC
 **Phones later.** The app's code is laid out as Tauri 2 expects for iOS and Android (a library with the mobile entry point), but no mobile target is built. Open decisions before one can be: the list and its server stay on the computer, so a phone needs (1) remote access to a server that today listens on `127.0.0.1` only, (2) pairing that gives a phone its own revocable token instead of the per-run one, (3) TLS the phone trusts, and Host/Origin rules for that address, and (4) which rights a remote device gets: reading and answering, or also approvals and Run command. Nothing is opened to the network until these are decided.
 **Fix by agent** (page button, TUI `f`) on a blocked sdlc item records `fix requested`; the next `next` or `take` hands the block to an agent once (exit `0`, `"fix": true`), then it stops the queue again until cleared.
 To start an agent right away, put a command in `todo-agent.json` beside the to-do file, for example `{"fix": ["claude", "-p", "follow {kit}/todo/AGENT.md; take {id} and clear its block"]}`; `{id}`, `{kit}` and `{project}` are filled in and it runs detached in the project.
-**Ask about a card** (panel, `Q`): a conversation about one card, apart from the answer box, so a question is never recorded as a decision. Your own installed and signed-in CLI answers, Claude Code or Codex, switchable per question; the app has no login and stores no token. It is off until `todo-agent.json` has `ask`:
+**Ask about a card** (panel, `Q`): a conversation about one card, apart from the answer box, so a question is never recorded as a decision. Ask in the **Dev details** tab for a technical answer that cites the relevant classes, SQL, tables and lines of code. Your own installed and signed-in CLI answers, Claude Code or Codex, switchable per question; the app has no login and stores no token. It is off until `todo-agent.json` has `ask`:
 
 ```json
 { "ask": { "engines": ["claude", { "id": "codex", "effort": "medium", "tier": "fast" }],

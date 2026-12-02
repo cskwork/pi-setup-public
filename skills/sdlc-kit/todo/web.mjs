@@ -13,6 +13,11 @@ import { TEXT_MAX } from './ask.mjs';
 
 const execute = promisify(execFile);
 const defaultKit = fileURLToPath(new URL('../', import.meta.url));
+function readKitVersion(kit) {
+  try { return fs.readFileSync(path.join(kit, 'VERSION'), 'utf8').trim(); }
+  catch { return ''; }
+}
+const runningKitVersion = readKitVersion(defaultKit);
 const here = fileURLToPath(new URL('./', import.meta.url));
 const bodyLimit = 64 * 1024;
 const js = 'text/javascript; charset=utf-8';
@@ -296,7 +301,9 @@ export async function startWeb({ file = core.todoPath(), kit = defaultKit, port 
     const model = core.load(file);
     // The version hashes the item as loaded; the working marker is not part of it.
     return { items: core.withWorking(model.items, file).map((item, i) => ({ ...item, ...(item.exec ? { execPath: canExec ? resolveCommand(item.exec.argv[0], commandPath) : '', ...(canExec ? {} : { execUnsupported: true }) } : {}), version: core.itemVersion(model.items[i], model), turn: statusOf(item) })), file, lang,
-      feed: feedState.feed, ...(feedState.error ? { feedError: feedState.error } : {}) };
+      feed: feedState.feed, ...(feedState.error ? { feedError: feedState.error } : {}),
+      // `serve` (this server) is fixed by restarting it; the app's own server by reinstalling the app.
+      kit: { running: runningKitVersion, disk: readKitVersion(kit), server: 'serve' } };
   };
   const sendEvent = (res, value, event = '') => res.write(`${event ? `event: ${event}\n` : ''}data: ${JSON.stringify(value)}\n\n`);
   const broadcast = () => {
@@ -332,7 +339,8 @@ export async function startWeb({ file = core.todoPath(), kit = defaultKit, port 
     askings.add(child);
     child.stdin.on('error', () => { /* it ended first */ });
     // Its input stays open: the end of it is how the question is stopped.
-    child.stdin.write(`${JSON.stringify({ id: body.id, engine: body.engine, text: body.text, lang: isLanguage(body.lang) ? body.lang : lang })}\n`);
+    const detail = body.detail === 'dev' ? 'dev' : 'plain';
+    child.stdin.write(`${JSON.stringify({ id: body.id, engine: body.engine, text: body.text, lang: isLanguage(body.lang) ? body.lang : lang, detail })}\n`);
     res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
     const beat = setInterval(() => res.write('\n'), 1000);
     // Whole lines only: a heartbeat must not land inside one.

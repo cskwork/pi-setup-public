@@ -32,7 +32,7 @@ export async function readAsk(response, on) {
 }
 
 // hold(entry) and flush(key): the page's 8-second undo. moveToReply(item, text) fills the answer box.
-export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
+export function createAsk({ page, $, el, doc, hold, flush, moveToReply, getDetailMode }) {
   const t = (key, vars) => page.t(key, vars);
   const store = {
     get(key) { try { return localStorage.getItem(`sdlc-todo.${key}`) || ''; } catch { return ''; } },
@@ -40,10 +40,11 @@ export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
   };
   const talks = new Map();
   const talkOf = key => {
-    if (!talks.has(key)) talks.set(key, { info: null, messages: [], loading: null, loadError: '', draft: '', pending: null, error: null, clearing: false, clearTask: null, holdKey: '', again: [] });
+    if (!talks.has(key)) talks.set(key, { info: null, messages: [], loading: null, loadError: '', draft: '', typing: false, pending: null, error: null, clearing: false, clearTask: null, holdKey: '', again: [] });
     return talks.get(key);
   };
-  let open = store.get('askOpen') === 'yes', chosen = store.get('askEngine');
+  // Open unless the person closed it. The old key ('askOpen') is not read: under it, never having opened meant closed.
+  let open = store.get('askClosed') !== 'yes', chosen = store.get('askEngine');
   let clears = 0;
   let now = null, slot = null, markdown = null; // now: { key, item, yours, canReply } of the card on screen
   const section = $('ask'), field = $('ask-text');
@@ -96,13 +97,15 @@ export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
   function setOpen(next) {
     const opened = next && !open;
     open = next;
-    store.set('askOpen', open ? 'yes' : 'no');
+    store.set('askClosed', open ? 'no' : 'yes');
     if (opened) refresh();
     render();
   }
 
   // ---------- asking ----------
   const onScreen = talk => !!now && talkOf(now.key) === talk;
+  // The field is folded until the person asks for it; words in it keep it open.
+  const focusInput = () => ($('ask-form').hidden ? $('ask-own') : field).focus({ preventScroll: true });
   // An unanswered question goes back into the field; when the person is already writing another there, it waits beside it.
   const giveBack = (talk, text) => {
     if (talk.draft.trim() && talk.draft.trim() !== text) { if (!talk.again.includes(text)) talk.again.push(text); return; }
@@ -112,9 +115,10 @@ export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
   async function send(key, item, text) {
     const talk = talkOf(key);
     text = text.trim().slice(0, 4000);
-    if (!text) { field.focus(); return; }
+    if (!text) { focusInput(); return; }
     // One question at a time on a card: a second one waits in the field, untouched.
     if (talk.pending) { if (talk.draft.trim() !== text) { giveBack(talk, text); render(); } return; }
+    const detail = getDetailMode?.() === 'dev' ? 'dev' : 'plain';
     const pending = talk.pending = { text, engine: engineOf(talk), steps: [], answer: '', stopped: false, controller: new AbortController() };
     talk.error = null;
     if (talk.draft.trim() === text) { talk.draft = ''; if (now?.key === key) { field.value = ''; fit(); } }
@@ -126,7 +130,7 @@ export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
       const cleared = await (flush(talk.holdKey) ?? talk.clearTask);
       // A question never goes into the conversation the person just asked to drop.
       if (cleared === false) throw new Error(t('ask.clearFailed'));
-      const response = await page.raw('/api/ask', { body: { id: item.id, engine: pending.engine, text, lang: page.lang }, signal: pending.controller.signal });
+      const response = await page.raw('/api/ask', { body: { id: item.id, engine: pending.engine, text, lang: page.lang, detail }, signal: pending.controller.signal });
       if (!response.ok) throw await page.failure(response);
       const end = await readAsk(response, {
         step(step) { pending.steps.push(step); render(); },
@@ -149,7 +153,7 @@ export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
     talk.pending = null;
     if (pending.stopped) page.announce(t('ask.stopped'));
     render();
-    if (stop && onScreen(talk)) field.focus({ preventScroll: true });
+    if (stop && onScreen(talk)) focusInput();
   }
   function stop() {
     const pending = now && talkOf(now.key).pending;
@@ -171,7 +175,7 @@ export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
     talk.messages = [];
     talk.error = null;
     render();
-    field.focus({ preventScroll: true });
+    focusInput();
   }
 
   // ---------- drawing ----------
@@ -252,6 +256,13 @@ export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
       return button('secondary', text, () => send(now.key, now.item, text));
     })));
     for (const node of $('ask-named').children) node.disabled = !!pending;
+    if (talk.draft.trim()) talk.typing = true;
+    // Words given back unfold the field under a focused "own words" button: focus follows rather than falling to the page.
+    const unfolding = talk.typing && doc.activeElement === $('ask-own');
+    $('ask-form').hidden = !talk.typing;
+    $('ask-own').hidden = talk.typing;
+    $('ask-own').setAttribute('aria-expanded', String(talk.typing));
+    if (unfolding) field.focus({ preventScroll: true });
     $('ask-send').disabled = !!pending;
     const failed = talk.error;
     $('ask-error').hidden = !failed;
@@ -278,9 +289,10 @@ export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
 
   // ---------- controls ----------
   $('ask-toggle').addEventListener('click', () => setOpen(!open));
+  $('ask-own').addEventListener('click', () => { if (!now) return; talkOf(now.key).typing = true; render(); field.focus(); });
   $('ask-retry').addEventListener('click', () => { if (now) load(now.key, now.item.id); });
   $('ask-stop').addEventListener('click', stop);
-  $('ask-again-drop').addEventListener('click', () => { talkOf(now.key).again.shift(); render(); field.focus({ preventScroll: true }); });
+  $('ask-again-drop').addEventListener('click', () => { talkOf(now.key).again.shift(); render(); focusInput(); });
   $('ask-again-send').addEventListener('click', () => { const talk = talkOf(now.key), text = talk.again.shift(); if (text) send(now.key, now.item, text); });
   $('ask-clear').addEventListener('click', clear);
   $('ask-form').addEventListener('submit', event => { event.preventDefault(); if (now) send(now.key, now.item, field.value); });
@@ -296,6 +308,7 @@ export function createAsk({ page, $, el, doc, hold, flush, moveToReply }) {
   return {
     show, ready, render,
     focus() {
+      if (now) talkOf(now.key).typing = true;
       setOpen(true);
       const key = now?.key, put = () => ($('ask-on').hidden ? $('ask-toggle') : field).focus();
       put();
