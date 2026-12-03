@@ -65,8 +65,9 @@ function splitDevSection(markdown) {
     if (skipping && /^#{1,2}\s/.test(line)) skipping = false;
     (skipping ? dev : out).push(line);
   }
-  const hasDevSection = dev.join('\n').replace(/<!--[\s\S]*?-->/g, '').trim().length > 0;
-  return { plainMarkdown: out.join('\n').trim(), hasDevSection };
+  const devMarkdown = dev.join('\n').trim();
+  const hasDevSection = devMarkdown.replace(/<!--[\s\S]*?-->/g, '').trim().length > 0;
+  return { plainMarkdown: out.join('\n').trim(), devMarkdown: hasDevSection ? devMarkdown : '', hasDevSection };
 }
 const tagOf = title => title.match(/^\[([^\]]+)\]\s*/);
 // Line 1 names the ticket (or the [tag] of a title); line 2 is the title without it.
@@ -128,6 +129,25 @@ function ageOf(card, now) {
 }
 const toneOf = card => card.working ? 'working' : { you: 'wait', blocked: 'blocked', others: 'open', agent: 'busy', done: 'ok' }[card.lane];
 const lastReply = item => [...item.events].reverse().find(event => event.who === 'human' && /^reply — /.test(event.what))?.what.slice(8) || '';
+function tierLabel(card) {
+  if (card.lane !== 'you' || (card.sent && card.actor !== 'you') || !card.answerKind) return '';
+  if (card.answerKind === 'choose') return t('board.tier.choose', { count: card.target.choices?.length || 0 });
+  return t(`board.tier.${card.answerKind}`);
+}
+function cardAskPreview(card, status) {
+  if (card.lane !== 'you' && card.lane !== 'blocked') return '';
+  const target = card.target;
+  const raw = status.gate ? t(`next.${status.kind}`) : str(target.waiting) || (target.exec ? t('run.ask') : '') || str(target.sdlc?.action);
+  if (!raw) return '';
+  return plain(raw)
+    .replace(/^공장 대기\s*—\s*/, '')
+    .replace(/^(?:env-human|human-risk|Jira 내 차례)\s*[:：]\s*/, '')
+    .replace(/^할 일\s*[:：]\s*/, '')
+    .replace(/\s*·\s*\[202\d-\d\d-\d\dT.*$/, '')
+    .replace(/\s*[—·]\s*번호로 답.*$/, '')
+    .replace(/\s*·\s*(?:하신 뒤 했다고 답해 주세요|고르지 않아도 막히는 것은 없습니다|조치하면 다음 점검에서 확인해요.*|\[Jira에 답했어요\].*|\[명령 실행\].*)$/, '')
+    .trim();
+}
 
 // ---------- view ----------
 const narrow = matchMedia('(max-width: 899px)');
@@ -205,6 +225,10 @@ function renderStrip() {
   const working = cards.filter(card => card.working).length;
   if (working) parts.push(el('span', 'working-now', t('board.workingNow', { count: working })));
   counts.replaceChildren(...parts);
+  const answerCount = yourQueue().filter(card => card.needsAnswer).length;
+  const nextButton = $('next-answer');
+  nextButton.hidden = !answerCount || currentView() !== 'board';
+  if (!nextButton.hidden) nextButton.textContent = `${t('board.nextAnswer')} (${answerCount})`;
   const feed = record(page.feed), status = record(feed?.status), box = $('feed-status');
   const oldApp = page.kitStale;
   box.hidden = !feed && !page.feedError && !oldApp;
@@ -299,20 +323,24 @@ function cardNode(card, now) {
     node.dataset.key = card.key;
     const top = el('span', 'card-top'), meta = el('span', 'card-meta'), end = el('span', 'card-end');
     node._refs = { key: el('span', 'card-key'), proj: el('span', 'card-proj'), title: el('span', 'card-title'),
-      wait: el('span', 'card-wait'), chip: el('span', 'card-chip'), age: el('span', 'card-age'), sent: el('span', 'card-sent'),
+      ask: el('span', 'card-ask'), wait: el('span', 'card-wait'), action: el('span', 'card-action'),
+      chip: el('span', 'card-chip'), age: el('span', 'card-age'), sent: el('span', 'card-sent'),
       dot: el('span', 'status-dot'), status: el('span', 'visually-hidden') };
     const r = node._refs;
     // Spaces between the parts keep words apart in the name read from the card's text.
     top.append(r.key, ' ', r.proj);
     // The age, "answer sent" and the dot move to a second line together when the chip leaves no room.
     end.append(r.age, ' ', r.sent, ' ', r.status, r.dot);
-    meta.append(r.chip, ' ', end);
-    node.append(top, ' ', r.title, ' ', r.wait, ' ', meta);
+    meta.append(r.action, ' ', r.chip, ' ', end);
+    node.append(top, ' ', r.title, ' ', r.ask, ' ', r.wait, ' ', meta);
     nodes.set(card.key, node);
   }
   const r = node._refs, words = cardWords(card), proj = projectChip(card), age = ageOf(card, now);
+  const targetStatus = statusOf(card.target);
   const status = statusLabel(t, card.target, now), wait = waitWords(card);
-  const sig = JSON.stringify([page.lang, words, proj, age, wait, card.chip, card.lane, card.working, card.sent, card.pinned, card.needsHuman, status]);
+  const action = tierLabel(card), askText = card.lane === 'you' || card.lane === 'blocked' ? cardAskPreview(card, targetStatus) : '';
+  const priority = card.lane === 'you' ? (card.needsAnswer ? 'answer' : 'soft') : '';
+  const sig = JSON.stringify([page.lang, words, proj, age, wait, action, askText, priority, card.answerKind, card.chip, card.lane, card.working, card.sent, card.pinned, card.needsHuman, status]);
   if (node._sig !== sig) {
     node._sig = sig;
     r.key.textContent = words.key || words.title;
@@ -320,8 +348,12 @@ function cardNode(card, now) {
     r.title.hidden = !words.key;
     r.proj.textContent = proj;
     r.proj.hidden = !proj;
+    r.ask.textContent = askText;
+    r.ask.hidden = !askText || askText === words.title;
     r.wait.textContent = r.wait.title = wait;
     r.wait.hidden = !wait;
+    r.action.textContent = action;
+    r.action.hidden = !action;
     r.chip.textContent = card.chip;
     r.chip.hidden = !card.chip;
     r.age.textContent = age;
@@ -330,7 +362,8 @@ function cardNode(card, now) {
     r.dot.dataset.tone = toneOf(card);
     r.dot.title = status;
     node.dataset.tone = toneOf(card);
-    node.classList.toggle('edge', card.pinned || card.needsHuman);
+    node.dataset.priority = priority;
+    node.dataset.answerKind = card.answerKind || '';
     node.title = (card.work || card.target).title;
     // The card's name is its visible words (a narrow cell hides the project chip from both), then the dot's status.
     r.status.textContent = status;
@@ -358,10 +391,15 @@ function renderBoard(now) {
   for (const head of grid.querySelectorAll('.lane-head')) {
     const lane = head.dataset.lane, here = cards.filter(card => card.lane === lane && !['done', 'legacy'].includes(card.column));
     const hidden = showStale ? 0 : here.filter(card => card.stale).length;
+    const activeHere = here.length - hidden;
+    const answerCount = lane === 'you' ? here.filter(card => card.needsAnswer && (showStale || !card.stale)).length : 0;
     head.querySelector('.lane-name').textContent = t(`board.lane.${lane}`);
-    head.querySelector('.lane-count').textContent = [t('board.count', { count: here.length - hidden }), hidden ? t('board.hidden', { count: hidden }) : ''].filter(Boolean).join(' · ');
+    const countLabel = lane === 'you' && answerCount > 0 && answerCount < activeHere
+      ? `${t('board.answerCount', { count: answerCount })} · ${t('board.count', { count: activeHere })}`
+      : t('board.count', { count: activeHere });
+    head.querySelector('.lane-count').textContent = [countLabel, hidden ? t('board.hidden', { count: hidden }) : ''].filter(Boolean).join(' · ');
     // An empty lane shrinks to its label; its cells follow.
-    const none = here.length - hidden === 0;
+    const none = activeHere === 0;
     head.toggleAttribute('data-empty', none);
     for (const [key, cell] of cells) if (key.startsWith(`${lane}|`)) cell.toggleAttribute('data-empty', none);
     const empty = head.querySelector('.lane-empty');
@@ -375,8 +413,11 @@ function renderBoard(now) {
     if (card.column === 'legacy') { legacy.push(cardNode(card, now)); continue; }
     const cell = card.column === 'done' ? cells.get('done') : cells.get(`${card.lane}|${card.column}`);
     if (!cell) continue;
-    // Pinned cards lead their cell; otherwise the list's order, which is the order agents work in.
-    want.get(cell)[card.pinned ? 'unshift' : 'push'](cardNode(card, now));
+    want.get(cell).push(cardNode(card, now));
+  }
+  // Within each cell, pinned cards lead, then real answers (needsAnswer), then soft/other cards in list order.
+  for (const [, list] of want) {
+    list.sort((a, b) => (b._card.pinned - a._card.pinned) || ((b._card.needsAnswer ? 1 : 0) - (a._card.needsAnswer ? 1 : 0)));
   }
   const kept = new Set([...want.values()].flat().concat(legacy));
   for (const [key, node] of nodes) if (!kept.has(node)) { node.remove(); nodes.delete(key); }
@@ -429,8 +470,16 @@ const sending = new Set(); // item ids whose request is on its way
 const locked = item => sending.has(item.id) || held?.id === item.id;
 function yourQueue() {
   const order = [...(cards.some(card => card.column === 'general') ? ['general'] : []), ...boardColumns];
-  return order.flatMap(column => cards.filter(card => card.lane === 'you' && card.column === column && (showStale || !card.stale)));
+  const all = order.flatMap(column => cards.filter(card => card.lane === 'you' && card.column === column && (showStale || !card.stale)));
+  return [...all.filter(card => card.needsAnswer), ...all.filter(card => !card.needsAnswer)];
 }
+$('next-answer').addEventListener('click', () => {
+  const answers = yourQueue().filter(card => card.needsAnswer);
+  if (!answers.length) return;
+  const at = answers.findIndex(card => card.key === selectedKey);
+  const next = at >= 0 ? answers[(at + 1) % answers.length] : answers[0];
+  select(next.key, true);
+});
 function select(key, focusPanel) {
   if (!cards.some(card => card.key === key)) return;
   selectedKey = key;
@@ -596,6 +645,12 @@ function syncDetailModeButtons() {
   $('panel-mode-plain').setAttribute('aria-pressed', String(detailMode === 'plain'));
   $('panel-mode-dev').setAttribute('aria-pressed', String(detailMode === 'dev'));
 }
+function syncDevIndicator(hasDevSection) {
+  const button = $('panel-mode-dev');
+  button.dataset.hasDev = String(Boolean(hasDevSection));
+  if (hasDevSection) button.dataset.tip = t('panel.modeDevHas');
+  else delete button.dataset.tip;
+}
 function setDetailMode(mode) {
   detailMode = mode === 'dev' ? 'dev' : 'plain';
   try { localStorage.setItem(detailModeKey, detailMode); } catch { /* private mode */ }
@@ -617,7 +672,7 @@ function renderPanel(now) {
   const queue = yourQueue(), at = card ? queue.findIndex(c => c.key === card.key) : -1;
   $('panel-page').textContent = at >= 0 ? t('panel.page', { n: at + 1, total: queue.length }) : t('panel.pageOther', { total: queue.length });
   $('panel-prev').disabled = $('panel-next').disabled = !queue.length || (queue.length === 1 && at === 0);
-  if (!card) { dropEvidence(); return; }
+  if (!card) { panelSig = ''; syncDevIndicator(false); dropEvidence(); return; }
   const item = card.target;
   // Coming to a card whose brief may have changed reads it anew, so words and pictures are of one version.
   if (panelTarget?.id !== item.id && item.brief && ![undefined, item.version].includes(documents.get(docKey(item))?.version)) documents.delete(docKey(item));
@@ -640,13 +695,44 @@ function renderPanel(now) {
   } else if (seeded !== null) $('panel-reply-text').value = seeded;
   panelTarget = item;
   panelCard = card;
+  panel.dataset.needsAnswer = String(card.lane === 'you' && !!card.needsAnswer);
   const words = cardWords(card), status = statusOf(item), glance = doc && !doc.pending && !doc.error ? glanceOf(doc.markdown) : null;
+  const devSplit = doc && !doc.pending && !doc.error ? splitDevSection(doc.markdown) : null;
+  syncDevIndicator(Boolean(devSplit?.hasDevSection));
   const fields = glance?.fields || {};
   $('panel-title').textContent = words.key ? words.title : (card.work || item).title;
-  // The ticket and project sit with the status under the title, not as a label above it.
-  const tags = [[words.key, 'tag key-tag'], [projectChip(card), 'tag'], [t(`board.lane.${card.lane}`), `tag tone-${toneOf(card)}`],
-    [t(`board.column.${card.column}`), 'tag'], [card.work || !fields.phase ? '' : phaseLabel(t, fields.phase.toLowerCase()), 'tag'], [item.done || item.pin ? '' : mustDecide(item, status) ? t('decide.yours') : status.actor === 'you' ? t('decide.suggested') : '', 'tag'], [card.chip, 'tag'], [ageOf(card, now), 'tag']];
+  const url = card.link?.url, hasTicket = isHttp(url);
+  const ticketButton = $('panel-ticket');
+  ticketButton.hidden = !hasTicket;
+  if (hasTicket) {
+    const ticketLabel = words.key || card.link?.label || t('panel.ticket');
+    ticketButton.textContent = `${ticketLabel} ↗`;
+    const label = `${ticketLabel} · ${t('panel.ticket')}`;
+    ticketButton.setAttribute('aria-label', label);
+    ticketButton.dataset.tip = t('tip.withKeys', { name: label, keys: 'T' });
+  } else {
+    ticketButton.textContent = '';
+    ticketButton.removeAttribute?.('aria-label');
+    delete ticketButton.dataset.tip;
+  }
+  $('panel-tickets').replaceChildren(...moreTickets(card).map(ticket => {
+    const button = el('button', 'tag ticket-link ticket-more', `${ticket.label} ↗`);
+    button.type = 'button';
+    button.setAttribute('aria-label', `${ticket.label} · ${t('panel.ticket')}`);
+    button.addEventListener('click', () => openTicket(ticket.url));
+    return button;
+  }));
+  // Core tags stay visible without creating a badge wall; secondary metadata sits on a quiet single line below.
+  const hasSuggestion = item.pick != null || Boolean(item.suggest);
+  const decisionTag = card.lane === 'you' && !item.done && !item.pin
+    ? (mustDecide(item, status) ? t('decide.yours') : hasSuggestion ? t('decide.suggested') : '') : '';
+  const tags = [[hasTicket ? '' : words.key, 'tag key-tag'], [t(`board.lane.${card.lane}`), `tag tone-${toneOf(card)}`],
+    [t(`board.column.${card.column}`), 'tag'], [decisionTag, 'tag']];
   $('panel-tags').replaceChildren(...tags.filter(([text]) => text).map(([text, className]) => el('span', className, text)));
+  const metaLine = [projectChip(card), card.work || !fields.phase ? '' : phaseLabel(t, fields.phase.toLowerCase()), card.chip, ageOf(card, now)]
+    .filter(Boolean).join(' · ');
+  $('panel-meta-line').hidden = !metaLine;
+  $('panel-meta-line').textContent = metaLine;
 
   // What the human is asked, from the brief's At a glance when there is one.
   const sent = card.members.find(member => member.status !== 'blocked' && statusOf(member).kind === 'handoff');
@@ -669,11 +755,15 @@ function renderPanel(now) {
   const uncertain = formatText(fields['uncertain']);
   $('panel-uncertain').hidden = !uncertain;
   $('panel-uncertain-text').textContent = uncertain;
+  let anyContext = false;
   for (const [id, name] of [['panel-background', 'background'], ['panel-changes', 'what changes'], ['panel-why', 'why']]) {
     const value = formatText(fields[name]);
     $(id).hidden = !value;
+    if (value) anyContext = true;
     $(id).replaceChildren(el('span', 'muted-label', t(`panel.${id.slice(6)}`)), document.createTextNode(value));
   }
+  $('panel-context').hidden = !anyContext;
+  renderDevSurface(card, item, doc, devSplit);
   const target = $('panel-target');
   target.hidden = card.members.length < 2 || item.done;
   target.textContent = t('panel.target', { title: item.title });
@@ -690,15 +780,57 @@ function renderPanel(now) {
   $('panel-done').hidden = false;
   $('panel-done').disabled = locked(item);
   $('panel-done').textContent = t(item.done ? 'panel.reopen' : 'panel.done');
-  const url = card.link?.url;
-  $('panel-ticket').hidden = !isHttp(url);
-  $('panel-tickets').replaceChildren(...moreTickets(card).map(ticket => {
-    const button = el('button', 'secondary', `↗ ${ticket.label}`);
-    button.type = 'button';
-    button.addEventListener('click', () => openTicket(ticket.url));
-    return button;
-  }));
   renderDetails(card, item, doc);
+}
+let devDocRound = 0;
+function renderDevSurface(card, item, doc, devSplit) {
+  const round = ++devDocRound;
+  const box = $('panel-dev');
+  const show = detailMode === 'dev';
+  box.hidden = !show;
+  if (!show) return;
+  const dl = $('panel-dev-meta');
+  dl.replaceChildren();
+  const add = (name, value) => { if (!value) return; dl.append(el('dt', '', name), el('dd', '', value)); };
+  const repos = [...new Set(card.members.flatMap(member => member.repos || []))];
+  if (repos.length) add(t('field.repos'), repos.join(', '));
+  if (card.work) add(t('field.work'), `${card.work.sdlc.slug} · ${phaseLabel(t, card.work.sdlc.phase)} · ${card.work.sdlc.state}`);
+  add(t('field.project'), item.project);
+  const hasDev = Boolean(devSplit?.hasDevSection);
+  if (!hasDev) {
+    const latest = card.members.flatMap(member => member.events || []).sort((a, b) => b.at.localeCompare(a.at))[0];
+    if (latest) add(t('panel.latestEvent'), `${latest.at} · ${latest.who} · ${latest.what}`);
+  }
+  const hasMeta = dl.children.length > 0;
+  dl.hidden = !hasMeta;
+  const docBox = $('panel-dev-doc'), empty = $('panel-dev-empty');
+  if (doc?.pending) {
+    docBox.hidden = false;
+    docBox.replaceChildren(el('p', 'hint', t('artifact.loading')));
+    empty.hidden = true;
+    return;
+  }
+  if (doc?.error) {
+    docBox.hidden = false;
+    docBox.replaceChildren(el('p', 'field-error', t('artifact.failed', { message: doc.error })));
+    empty.hidden = true;
+    return;
+  }
+  if (hasDev) {
+    docBox.hidden = false;
+    docBox.replaceChildren();
+    empty.hidden = true;
+    import('./markdown.js').then(({ renderMarkdown, addCopyButtons }) => {
+      if (round !== devDocRound) return;
+      docBox.innerHTML = renderMarkdown(devSplit.devMarkdown);
+      addCopyButtons(docBox, copyOptions);
+    });
+    return;
+  }
+  docBox.hidden = true;
+  docBox.replaceChildren();
+  empty.hidden = false;
+  empty.textContent = t(hasMeta ? 'panel.devMetaOnly' : 'panel.devEmpty');
 }
 // The brief's "your call" when it asks something; otherwise the item's own words for whoever acts next.
 function questionOf(card, item, status, fields, now, format = plain) {
@@ -785,7 +917,7 @@ function dropEvidence() {
   for (const url of evidenceUrls) URL.revokeObjectURL(url);
   evidenceUrls = [];
   $('panel-evidence').replaceChildren();
-  $('evidence-large').removeAttribute('src');
+  $('evidence-large-host').replaceChildren();
 }
 function renderEvidence(item, value, version) {
   // A picture someone is looking at stays; its card catches up when it is closed.
@@ -820,8 +952,11 @@ function renderEvidence(item, value, version) {
       open.disabled = false;
       open.addEventListener('click', () => {
         $('evidence-title').textContent = label;
-        $('evidence-large').src = url;
-        $('evidence-large').alt = label;
+        const large = el('img');
+        large.id = 'evidence-large';
+        large.src = url;
+        large.alt = label;
+        $('evidence-large-host').replaceChildren(large);
         $('evidence-view').showModal();
       });
     }).catch(() => { if (round === evidenceRound) failed(); });
