@@ -68,6 +68,52 @@ fn disk_kit_version(kit: &Path) -> String {
 pub fn todo_path() -> String { setting("SDLC_TODO").unwrap_or_else(|| js::join(&js::home(), &[".sdlc", "todo.md"])) }
 pub fn session_path() -> PathBuf { setting("SDLC_TODO_SESSION").unwrap_or_else(|| js::join(&js::dirname(&todo_path()), &["todo-web.json"])).into() }
 
+#[cfg(unix)]
+const APP_LOG_MAX_BYTES: u64 = 512 * 1024;
+
+/// Opens the desktop app's owner-only diagnostic log, rotating once when it passes `max_bytes`.
+#[cfg(any(unix, test))]
+fn open_app_log(log_file: &Path, max_bytes: u64) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = log_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::metadata(log_file).is_ok_and(|meta| meta.len() >= max_bytes) {
+        let mut rotated = log_file.as_os_str().to_os_string();
+        rotated.push(".1");
+        let _ = std::fs::rename(log_file, PathBuf::from(rotated));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let file = options.open(log_file)?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600)); }
+    Ok(file)
+}
+
+/// Finder / LaunchServices starts `.app` bundles with stderr pointed at `/dev/null`, silently dropping every
+/// `eprintln!` diagnostic. Redirect stderr to a private rotating log file only when stderr is `/dev/null`.
+pub fn attach_app_log(log_file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: fstat/stat/dup2 operate on valid file descriptors and static NUL-terminated path.
+        unsafe {
+            let mut err_stat: libc::stat = std::mem::zeroed();
+            let mut null_stat: libc::stat = std::mem::zeroed();
+            if libc::fstat(libc::STDERR_FILENO, &mut err_stat) != 0 { return; }
+            if libc::stat(c"/dev/null".as_ptr(), &mut null_stat) != 0 { return; }
+            if err_stat.st_dev != null_stat.st_dev || err_stat.st_ino != null_stat.st_ino { return; }
+            if let Ok(file) = open_app_log(log_file, APP_LOG_MAX_BYTES) {
+                let _ = libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = log_file;
+}
+
 impl Options {
     /// The server `todo.mjs serve` would be: the list from the environment, pages and scripts from the kit.
     pub fn for_kit(kit: &Path, session: &Path, node: &str, lang: &str) -> Options {
@@ -135,6 +181,8 @@ struct Server {
     clients: Mutex<Vec<mpsc::SyncSender<Arc<str>>>>,
     feed: Mutex<Feed>,
     workspace_updated: AtomicU64,
+    /// Bumped when todo-advisors/briefs.json changes, so open pages fetch advisor briefs again.
+    advisor_briefs_updated: AtomicU64,
     syncing: Mutex<Option<Sync>>,
     search_path: OnceLock<String>,
     /// This server's nonce: it knows its own runs, whatever process id they carry.
@@ -281,12 +329,12 @@ pub fn start(options: Options) -> Result<Handle, String> {
     let feed = Mutex::new(read_feed(&options.feed));
     // Where each file stands before anything can change it under the watcher.
     let watched = [options.file.clone(), core::working_path(&options.file), options.feed.clone(),
-        workspace::workspace_path(&options.file)].map(|f| (stat(&f), f));
+        workspace::workspace_path(&options.file), advisor_briefs_path(&options.file)].map(|f| (stat(&f), f));
     let run_server = js::hex(&js::random::<4>()?);
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let server = Arc::new(Server { options, port, token, list, publishing: Mutex::default(), clients: Mutex::default(), feed,
-        workspace_updated: AtomicU64::new(0), syncing: Mutex::default(), search_path: OnceLock::new(), run_server,
+        workspace_updated: AtomicU64::new(0), advisor_briefs_updated: AtomicU64::new(0), syncing: Mutex::default(), search_path: OnceLock::new(), run_server,
         resync: Mutex::default(), closing: AtomicBool::new(false), incomplete: AtomicBool::new(false), connections: AtomicUsize::new(0), strangers: Mutex::default() });
     server.mark_dead_runs().map_err(|e| e.message)?;
     let handle = Handle { server };
@@ -296,7 +344,7 @@ pub fn start(options: Options) -> Result<Handle, String> {
     }
 }
 /// Starts the threads and shares the session; on an error the caller closes the server, which ends those that started.
-fn begin(server: &Arc<Server>, listener: TcpListener, watched: [(Stat, String); 4]) -> Result<(), String> {
+fn begin(server: &Arc<Server>, listener: TcpListener, watched: [(Stat, String); 5]) -> Result<(), String> {
     let (accepting, watching) = (server.clone(), server.clone());
     spawn("todo-accept", move || accepting.accept(listener))?;
     spawn("todo-watch", move || watching.watch(watched))?;
@@ -338,9 +386,14 @@ const RETRY_MOST: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy)]
 struct Resync { at: Instant, wait: Duration, left: u32 }
 const RESYNC_TRIES: u32 = 10;
+/// Scheduled advisor scans: when the watcher next looks at briefs.json, and the tick it started.
+const ADVISOR_EVERY: Duration = Duration::from_secs(60);
+struct AdvisorTick { next: Instant, child: Option<std::process::Child> }
 /// When the watcher next has something to do besides a changed file: a marker runs out, or a change not yet shown is tried again.
 struct View { expiry: Option<i64>, retry: Option<(Instant, Duration)>, flush_at: Instant }
 type Stat = Option<(Option<SystemTime>, i64, i64, u64, u64)>;
+/// todo-advisors/briefs.json beside todo.md, as advisor-brief.mjs writes it.
+fn advisor_briefs_path(file: &str) -> String { js::join(&js::dirname(file), &["todo-advisors", "briefs.json"]) }
 fn stat(file: &str) -> Stat {
     let meta = std::fs::metadata(file).ok()?;
     #[cfg(unix)]
@@ -351,16 +404,34 @@ fn stat(file: &str) -> Stat {
 }
 
 impl Server {
-    /// Polls the list, the working markers, the feed and the workspace four times a second.
-    fn watch(self: Arc<Server>, mut files: [(Stat, String); 4]) {
+    /// Polls the list, the working markers, the feed, the workspace and the advisor briefs four times a second.
+    fn watch(self: Arc<Server>, mut files: [(Stat, String); 5]) {
         // The first look works the expiry out, and repeats it until it can.
         let mut view = View { expiry: None, retry: Some((Instant::now(), RETRY_FIRST)), flush_at: Instant::now() + KEEPALIVE };
+        let mut advisor = AdvisorTick { next: Instant::now() + ADVISOR_EVERY, child: None };
         while !self.closing.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(250));
-            let round = std::panic::AssertUnwindSafe(|| { self.look(&mut files, &mut view); self.sync_again(); });
+            let round = std::panic::AssertUnwindSafe(|| { self.look(&mut files, &mut view); self.sync_again(); self.advisor_tick(&mut advisor); });
             // The next round goes on from the state this one left.
             if std::panic::catch_unwind(round).is_err() { eprintln!("to-do watcher: a round failed"); }
         }
+    }
+    /// Once a minute, when briefs.json turns scheduled advisor scans on, starts `advisor-brief.mjs tick`, which decides
+    /// whether a scan is due. Nothing is spawned when the file is absent or disabled, or while an earlier tick runs.
+    fn advisor_tick(&self, tick: &mut AdvisorTick) {
+        if let Some(child) = tick.child.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) { return; }
+            tick.child = None;
+        }
+        if Instant::now() < tick.next { return; }
+        tick.next = Instant::now() + ADVISOR_EVERY;
+        if std::env::var("SDLC_TODO_NO_AUTO_ADVISOR").is_ok_and(|v| v == "1") { return; }
+        let Ok(text) = std::fs::read_to_string(advisor_briefs_path(&self.options.file)) else { return };
+        let enabled = json::parse(&text).is_some_and(|v| matches!(v.get("config").and_then(|c| c.get("enabled")), Some(Json::Bool(true))));
+        if !enabled { return; }
+        let mut command = self.script_command("advisor-brief.mjs", "tick");
+        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        match command.spawn() { Ok(child) => tick.child = Some(child), Err(error) => eprintln!("to-do advisor tick: {error}") }
     }
     /// Starts a due status refresh on its own thread: it takes seconds, and frames must not wait for it.
     fn sync_again(self: &Arc<Server>) {
@@ -377,8 +448,8 @@ impl Server {
         });
         if started.is_err() && due.left > 1 { locked(&self.resync).get_or_insert(again); }
     }
-    fn look(&self, files: &mut [(Stat, String); 4], view: &mut View) {
-        let mut changed = [false; 4];
+    fn look(&self, files: &mut [(Stat, String); 5], view: &mut View) {
+        let mut changed = [false; 5];
         for (i, (known, file)) in files.iter_mut().enumerate() {
             let now = stat(file);
             changed[i] = now != *known;
@@ -386,6 +457,7 @@ impl Server {
         }
         if changed[2] { *locked(&self.feed) = read_feed(&files[2].1); }
         if changed[3] { self.workspace_updated.fetch_add(1, Ordering::SeqCst); }
+        if changed[4] { self.advisor_briefs_updated.fetch_add(1, Ordering::SeqCst); }
         let news = changed.contains(&true) || view.expiry.is_some_and(|at| js::now_ms() >= at);
         // A frame or answer that had to leave something out asks for the whole list later.
         if self.incomplete.swap(false, Ordering::SeqCst) && view.retry.is_none() { view.retry = Some((Instant::now() + RETRY_FIRST, RETRY_FIRST)); }
@@ -481,6 +553,8 @@ impl Server {
         out.push_str(",\"server\":\"app\"}");
         out.push_str(",\"workspaceUpdatedAt\":");
         out.push_str(&self.workspace_updated.load(Ordering::SeqCst).to_string());
+        out.push_str(",\"advisorBriefsUpdatedAt\":");
+        out.push_str(&self.advisor_briefs_updated.load(Ordering::SeqCst).to_string());
         extra(&mut out);
         out.push('}');
         Ok(out)
@@ -598,7 +672,7 @@ impl Server {
             let origin = request.only("origin").and_then(|o| o.strip_prefix("http://"));
             let json = request.all("content-type").first().is_some_and(|kind| js::trim(kind.split(';').next().unwrap_or("")).eq_ignore_ascii_case("application/json"));
             if !origin.is_some_and(|o| hosts.iter().any(|h| h == o)) || !json { return forbidden(); }
-            if matches!(path.as_str(), "/api/workspace" | "/api/prototypes") && origin != host { return forbidden(); }
+            if matches!(path.as_str(), "/api/workspace" | "/api/prototypes" | "/api/advisor-briefs") && origin != host { return forbidden(); }
             return self.change(request, stream, &path);
         }
         if let Some((name, kind)) = asset(&path) {
@@ -623,6 +697,7 @@ impl Server {
             "/api/artifact" => self.artifact(request.param("id")).map(Reply::Json),
             "/api/ask" => self.ask_once("show", request.param("id").as_deref()),
             "/api/advisor-chat" => self.advisor_chat_once("show", request.param("thread").as_deref()),
+            "/api/advisor-briefs" => self.advisor_brief_once("show", None),
             "/api/evidence" => self.evidence(request.param("id"), request.param("src")),
             "/events" => self.events(request, stream),
             _ => Ok(Reply::Error(404, "not found".into())),
@@ -763,12 +838,16 @@ impl Server {
             }
             "/api/ask" => return self.ask(&body, request, stream),
             "/api/advisor-chat" => return self.advisor_chat(&body, request, stream),
+            "/api/advisor-briefs" => return self.advisor_brief(&body, request, stream),
             "/api/prototypes" => return self.prototype_request(&body).map(Reply::Json),
             "/api/exec" => {
                 let result = self.run_item(id, version, body.get("path").and_then(Json::text).as_deref())?;
                 return Ok(self.stored(|out| { out.push_str(",\"exec\":"); result.write(out); }));
             }
-            "/api/items" => core::add(list, &line(body.get("text"), "text", usize::MAX)?)?,
+            "/api/items" => {
+                let created = core::add(list, &line(body.get("text"), "text", usize::MAX)?)?;
+                return Ok(self.stored(|out| { out.push_str(",\"createdId\":"); json::quote(&created, out); }));
+            }
             "/api/item" => match body.get("op").and_then(Json::text).as_deref() {
                 Some("edit") => core::edit(list, id, version, &line(body.get("title"), "title", usize::MAX)?)?,
                 Some("move") => match body.get("delta") {
@@ -1069,6 +1148,30 @@ mod tests {
         assert!(live(&file).is_some_and(|session| session == handle.session()));
         for path in ["/proof", "/proof?n=xyz", "/proof?n=0123456789ABCDEF0123456789ABCDEF"] { assert_eq!(status(ask(&handle, "GET", path, "\r\n")), "400", "{path}"); }
         handle.close();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn app_log_creates_private_file_and_rotates_past_limit() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("sdlc-todo-applog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("todo-app.log");
+        {
+            let mut file = open_app_log(&log, 16).unwrap();
+            file.write_all(b"0123456789abcdef0123").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        {
+            let mut file = open_app_log(&log, 16).unwrap();
+            file.write_all(b"fresh\n").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "fresh\n");
+        assert_eq!(std::fs::read_to_string(dir.join("todo-app.log.1")).unwrap(), "0123456789abcdef0123");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

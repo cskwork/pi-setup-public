@@ -8,7 +8,7 @@ import {
   DEFAULT_PREFS, PREF_CHOICES, GOAL_ROOM_ID, ROOMS, DECOMPOSE_PRESETS,
   GOAL_TRACK, AUTO_STAGES, stageById, defaultState,
   createAutoGoalRecord, advanceGoalStep, requestPrototypeRevision, approvePrototypeAndLaunch, prototypePlan,
-  decomposeGoal,
+  decomposeGoal, DEFAULT_JUDGE_POLICY, JUDGE_POLICY_SWITCHES, JUDGE_CONFIDENCE_RANGE,
 } from './defaults.js';
 import {
   t, normalizeLang, LANG_CHOICES, LANG_LABELS,
@@ -17,9 +17,17 @@ import {
 import { icon } from './icons.js';
 import { createPrototypeView, isProjectPath } from './prototypes.js';
 import { parseDoc, viewerHtml, exportMarkdown, replyLine } from './plannotator.js';
-import { buildDecisionModel } from './decision-view.mjs';
+import {
+  buildDecisionModel, sortRunsNewestFirst, kitStaleInfo, criticalAlerts, findLiveJudgeItem,
+  normalizeFeedJudge, normalizeFeedDiscoveries, judgeVerdictsForKey, filterJudgeVerdicts, JUDGE_FILTERS,
+  normalizeJudgePolicy, formatJudgePolicyCommand, judgePoliciesMatch,
+  sortTasksByPriority, sortDoneNewestFirst, normalizeFeedJobs, formatRunJobCommand, isJobRunnable,
+  cleanDecisionTitle, FACTORY_FIX_TAG_RX,
+  LANES_RANGE, normalizeHostTelemetry, normalizeParallelLanes, formatLanesCommand, evaluateLanesLoad,
+  collectEvidenceItems, stripAtAGlanceEvidenceLine,
+} from './decision-view.mjs';
 import { renderMarkdown, addCopyButtons } from './markdown.js';
-import { gateOf, statusOf, ticketOf, glanceOf, evidenceLinks, feedEntryOf, displayCommand, shellWord, visibleText } from '../status.mjs';
+import { gateOf, statusOf, ticketOf, feedEntryOf, displayCommand, shellWord, visibleText } from '../status.mjs';
 
 /* ───────────── Utilities & Localization ───────────── */
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -83,8 +91,8 @@ function commonSkillDisplay(s) {
 function schedDisplay(j) {
   const def = DEFAULT_SCHED_MAP.get(j.id);
   const en = EN_SCHEDULES[j.id];
-  if (L() === 'en' && en && (!def || j.name === def.name)) return { name: en.name, cadence: en.cadence };
-  return { name: j.name, cadence: j.cadence };
+  if (L() === 'en' && en && (!def || j.name === def.name)) return { name: en.name, cadence: en.cadence, desc: en.desc || '' };
+  return { name: j.name, cadence: j.cadence, desc: (def && j.name === def.name ? def.desc : j.desc) || '' };
 }
 function stageDisplay(id) {
   const st = stageById(id);
@@ -166,12 +174,20 @@ const S = {
   conn: 'connecting',
   canExec: false,
   items: [],
+  kit: null,
+  dismissedAlerts: new Set(),
+  pendingCarry: null,
+  carriedDrafts: { replyById: new Map(), askById: new Map(), followById: new Map(), add: '', chat: '', proto: '' },
   feed: null,
   feedError: '',
   workspaceUpdatedAt: null,
+  advisorBriefsUpdatedAt: null, // server revision of todo-advisors/briefs.json; a change means another writer touched it
   wsReadOnlyError: '',
   pendingExec: null, // frozen { id, version, path } while #run-dialog is open
   evidenceBlobs: new Map(), // "itemId::src" -> blob URL
+  evidenceFetches: new Map(), // "itemId::src" -> in-flight Promise<blob URL>
+  lightbox: { items: [], index: 0, zoom: false },
+  tabScroll: {}, // main tab id -> #main scrollTop when the user left it
   hermesProfiles: [],
   quotas: [],
   ws: defaultState(),
@@ -186,10 +202,29 @@ const S = {
   layer: { kind: '', id: '', subId: '', confirmPause: null, editingTitle: false },
   chat: { room: GOAL_ROOM_ID, dm: null, advisorId: WINDOW_KIND === 'bot' && WINDOW_ID ? WINDOW_ID : 'ceo' },
   autoView: 'jobs',
+  jobRuns: new Set(), // job ids whose manual run request is in flight
+  judgeFilter: 'all',
+  judgeDraft: null, // unsaved Settings edits to S.ws.judgePolicy; null when Settings shows the saved policy
+  host: null, // normalized CPU/memory telemetry from GET /api/workspace `host`; null on older servers
+  hostLoading: false,
+  lanesSending: false,
+  lanesPending: null, // `lanes <N>` value sent to the factory that its feed has not confirmed yet
   skills: { view: 'common', bot: 'all' },
   open: new Set(['log']),
   lastTypingAt: 0,
   unsent: false,
+  // Proactive advisor briefs from /api/advisor-briefs (todo/advisor-brief.mjs).
+  briefs: {
+    loaded: false, loading: false, fetchedAt: 0, data: null, error: '',
+    selected: '', pane: 'list', pending: new Set(),
+    scanning: false, scanAbort: null, progress: { total: 0, done: 0, current: '', step: null, advised: 0, silent: 0 },
+    follow: new Map(), // adviceId -> { open, sending, abort, q, step, text, error, lastQ, draft }
+    evidence: null, // { id, index, loading, data, error }
+    composing: false, deferred: false,
+    // Config saves in flight, in order; a manual scan waits for them. configPending counts the saves of the current
+    // batch, and configBatchError keeps the first failure of that batch even when a later save in it succeeds.
+    configChain: Promise.resolve(), configPending: 0, configBatchError: '',
+  },
 };
 
 /* ───────────── Workspace Merge & Persistence ───────────── */
@@ -224,7 +259,10 @@ function mergeWorkspace(saved) {
   }));
   const cleanCommonSkills = (Array.isArray(saved.commonSkills) && saved.commonSkills.length ? saved.commonSkills : base.commonSkills)
     .map(s => ({ ...s, enabled: Boolean(s?.enabled), locked: Boolean(s?.locked) }));
-  const cleanSchedules = (Array.isArray(saved.schedules) && saved.schedules.length ? saved.schedules : base.schedules)
+  // Saved jobs keep their switch and last request; default jobs added in later releases are appended.
+  const savedSchedules = Array.isArray(saved.schedules) && saved.schedules.length ? saved.schedules.filter(j => j && typeof j === 'object' && j.id) : [];
+  const savedJobIds = new Set(savedSchedules.map(j => j.id));
+  const cleanSchedules = (savedSchedules.length ? [...savedSchedules, ...base.schedules.filter(j => !savedJobIds.has(j.id))] : base.schedules)
     .map(j => ({ ...j, enabled: Boolean(j?.enabled) }));
   const legacyRoundtableMembers = 'ceo,rnd,pm,finops,hr';
   const fullRoundtable = base.rooms.find(r => r.id === 'roundtable');
@@ -251,9 +289,11 @@ function mergeWorkspace(saved) {
     memosByItemId: saved.memosByItemId && typeof saved.memosByItemId === 'object' ? saved.memosByItemId : {},
     heldItemIds: Array.isArray(saved.heldItemIds) ? saved.heldItemIds : [],
     schedules: cleanSchedules,
-    judgeMode: saved.judgeMode === 'off' ? 'off' : 'on',
+    judgeMode: ['on', 'shadow', 'off'].includes(saved.judgeMode) ? saved.judgeMode : 'on',
+    judgePolicy: normalizeJudgePolicy(saved.judgePolicy, DEFAULT_JUDGE_POLICY),
     fullAutoMode: saved.fullAutoMode !== false,
     autoGoals: Array.isArray(saved.autoGoals) ? saved.autoGoals : [],
+    maxLanes: Number.isInteger(saved.maxLanes) && saved.maxLanes >= LANES_RANGE.min && saved.maxLanes <= LANES_RANGE.max ? saved.maxLanes : null,
   };
 }
 
@@ -366,6 +406,8 @@ function chatErrorText(err) {
   if (code === 'busy') return tr('err.busy');
   if (code === 'missing') return tr('err.missing');
   if (code === 'closed') return tr('err.closed');
+  if (code === 'ungrounded') return `${tr('advb.ungrounded')}${detail ? ` (${detail})` : ''}`;
+  if (code === 'config') return `${tr('advb.scanConfigFail')}${detail ? ` (${detail})` : ''}`;
   return detail || tr('err.generic');
 }
 
@@ -385,6 +427,7 @@ async function api(url, { method = 'GET', body } = {}) {
 async function loadWorkspace(silent = false) {
   try {
     const data = await api('/api/workspace');
+    S.host = normalizeHostTelemetry(data.host);
     S.hermesProfiles = Array.isArray(data.hermesProfiles) ? data.hermesProfiles : [];
     S.quotas = Array.isArray(data.quotas) ? data.quotas : [];
     if (data.capabilities) S.canExec = Boolean(data.capabilities.canExec);
@@ -396,6 +439,7 @@ async function loadWorkspace(silent = false) {
     }
     S.wsReadOnlyError = '';
     S.ws = mergeWorkspace(data.state);
+    S.board.kanbanGroup = S.ws.prefs.kanbanGroup;
     cacheDisplayPrefs();
     renderAll();
   } catch (err) {
@@ -406,6 +450,7 @@ async function loadWorkspace(silent = false) {
 function applyPayload(data) {
   if (!data || typeof data !== 'object') return;
   if (Array.isArray(data.items)) S.items = data.items;
+  if (data.kit && typeof data.kit === 'object') S.kit = data.kit;
   if ('feed' in data) S.feed = data.feed;
   if ('feedError' in data) S.feedError = data.feedError || '';
   if (typeof data.canExec === 'boolean') S.canExec = data.canExec;
@@ -414,12 +459,16 @@ function applyPayload(data) {
   if (prevWsAt !== null && S.workspaceUpdatedAt !== prevWsAt && wsSavePending === 0 && !saveTimer && Date.now() - lastLocalWsAt > 1200) {
     void loadWorkspace(true);
   }
-  // Keep selected decision valid
-  const pending = decisionItems();
-  if (!S.inbox.id || !pending.some(d => d.id === S.inbox.id)) {
-    S.inbox.id = pending[0]?.id || heldDecisionItems()[0]?.id || '';
-  }
+  const prevBriefsAt = S.advisorBriefsUpdatedAt;
+  if (data.advisorBriefsUpdatedAt != null) S.advisorBriefsUpdatedAt = data.advisorBriefsUpdatedAt;
+  // Briefs changed on disk (another tab, a scheduled tick), or the workspace did: settings, advice and the nav badge follow.
+  const briefsMoved = prevBriefsAt !== null && S.advisorBriefsUpdatedAt !== prevBriefsAt;
+  if (briefsMoved || (prevWsAt !== null && S.workspaceUpdatedAt !== prevWsAt)) void loadBriefs();
+  // Keep selected decision valid and drop carried drafts for resolved items
+  reconcileInboxSelection();
   renderAll();
+  restoreCarry();
+  tellUnsent();
   if (S.inbox.id) ensureArtifact(S.inbox.id);
 }
 
@@ -450,6 +499,44 @@ function renderConn() {
     el.hidden = true;
     el.textContent = '';
   }
+  renderTopBanners();
+}
+
+function renderTopBanners() {
+  const host = $('#top-banners');
+  if (!host || WINDOW_KIND) return;
+  host.setAttribute('aria-label', tr('banner.noticesAria'));
+  const rows = [];
+  const stale = kitStaleInfo(S.kit);
+  if (stale.stale) {
+    const key = stale.server === 'serve' ? 'banner.kitStaleServe' : 'banner.kitStaleApp';
+    rows.push(`<div class="top-banner is-stale" data-testid="kit-stale-banner" role="status">
+      <span class="top-banner-main"><span class="badge">${h(tr('banner.kitStaleBadge'))}</span><span>${h(tr(key, { running: stale.running, disk: stale.disk }))}</span></span>
+    </div>`);
+  }
+  const badAlerts = criticalAlerts(S.feed).filter(a => !S.dismissedAlerts.has(a.text));
+  for (const alert of badAlerts) {
+    rows.push(`<div class="top-banner is-bad" data-testid="critical-alert-banner" role="alert">
+      <span class="top-banner-main"><span class="badge tone-risk">${h(tr('auto.alertBad'))}</span><span>${h(alert.text)}</span></span>
+      <span class="top-banner-actions">
+        ${S.tab !== 'automation' ? `<button type="button" class="btn btn-quiet" data-action="tab" data-id="automation">${h(tr('banner.openAuto'))}</button>` : ''}
+        <button type="button" class="btn btn-quiet" data-action="dismiss-alert" data-text="${h(alert.text)}" aria-label="${h(tr('banner.dismiss'))}">${h(tr('banner.dismiss'))}</button>
+      </span>
+    </div>`);
+  }
+  if (!rows.length) {
+    if (!host.hidden || host.dataset.sig) {
+      host.hidden = true;
+      host.innerHTML = '';
+      host.dataset.sig = '';
+    }
+    return;
+  }
+  const html = rows.join('');
+  if (!host.hidden && host.dataset.sig === html) return;
+  host.hidden = false;
+  host.dataset.sig = html;
+  host.innerHTML = html;
 }
 
 /* ───────────── Ticket Popup & Follow (matching sdlc-kit board.js) ───────────── */
@@ -616,23 +703,50 @@ function openLayer(dlg) {
   if (!dlg.open) dlg.showModal();
 }
 
-/* ───────────── Preserve Focus & Inputs across Re-render ───────────── */
+/* ───────────── Preserve Focus, Inputs & Scroll across Re-render ───────────── */
+// The tab-like control the user just clicked, measured before its action re-renders; preserve() keeps it at
+// the same viewport Y so a sub-tab click never shifts the page.
+let clickAnchor = null;
+const ANCHOR_SEL = '[role="tab"], .tab, .seg-btn, .chip-btn';
+const SCROLL_KEEP_SEL = '[data-scroll-keep], .stream[id], .dlist[id], .side-list[id]';
+const keyOfEl = el => el.id ? { elId: el.id } : el.dataset?.action ? { action: el.dataset.action, id: el.dataset.id ?? '', opt: el.dataset.opt ?? '' } : null;
+const findByKey = (container, key) => key.elId ? document.getElementById(key.elId)
+  : $$(`[data-action="${CSS.escape(key.action)}"]`, container).find(n => (n.dataset.id ?? '') === key.id && (n.dataset.opt ?? '') === key.opt);
+
 function preserve(container, paint) {
   if (!container) return;
   const active = document.activeElement;
-  let key = null;
-  if (active && container.contains(active)) {
-    key = active.id ? { elId: active.id } : active.dataset?.action ? { action: active.dataset.action, id: active.dataset.id ?? '', opt: active.dataset.opt ?? '' } : null;
-  }
+  const key = active && container.contains(active) ? keyOfEl(active) : null;
   const values = $$('input[id], textarea[id]', container).map(el => ({ id: el.id, value: el.value, start: el.selectionStart, end: el.selectionEnd }));
+  // The one scroller that owns this container (#main, a dialog, or the page in a pop-out window).
+  const scroller = container.closest('.main, dialog') || (WINDOW_KIND ? document.scrollingElement : null);
+  const outer = scroller ? { top: scroller.scrollTop, left: scroller.scrollLeft } : null;
+  const inner = [...(container.matches(SCROLL_KEEP_SEL) ? [container] : []), ...$$(SCROLL_KEEP_SEL, container)]
+    .filter(el => el.scrollTop || el.scrollLeft)
+    .map(el => ({ el: el === container ? el : null, keep: el.dataset.scrollKeep || '', id: el.id, top: el.scrollTop, left: el.scrollLeft }));
+  const anchorKey = clickAnchor?.el && container.contains(clickAnchor.el) ? keyOfEl(clickAnchor.el) : null;
+  const anchorTop = anchorKey ? clickAnchor.top : null;
   paint();
   for (const v of values) {
     const el = document.getElementById(v.id);
     if (el && container.contains(el) && el.type !== 'checkbox' && !el.dataset.fresh && v.value) el.value = v.value;
   }
+  for (const s of inner) {
+    const el = s.el || (s.keep ? container.querySelector(`[data-scroll-keep="${CSS.escape(s.keep)}"]`) : s.id ? document.getElementById(s.id) : null);
+    if (el && container.contains(el)) { el.scrollTop = s.top; el.scrollLeft = s.left; }
+  }
+  if (outer) {
+    scroller.scrollTop = outer.top;
+    scroller.scrollLeft = outer.left;
+    // If something above the clicked tab grew or shrank, move the scroller by the same amount so the tab stays put.
+    const anchor = anchorKey ? findByKey(container, anchorKey) : null;
+    if (anchor && anchorTop != null) {
+      const delta = anchor.getBoundingClientRect().top - anchorTop;
+      if (Math.abs(delta) >= 1) scroller.scrollTop += delta;
+    }
+  }
   if (!key) return;
-  const el = key.elId ? document.getElementById(key.elId)
-    : $$(`[data-action="${CSS.escape(key.action)}"]`, container).find(n => (n.dataset.id ?? '') === key.id && (n.dataset.opt ?? '') === key.opt);
+  const el = findByKey(container, key);
   if (!el) return;
   el.focus({ preventScroll: true });
   const saved = values.find(v => v.id === el.id);
@@ -698,7 +812,7 @@ function workingCount() {
 function feedRunsFor(item) {
   const key = ticketOf(item) || item?.link?.label;
   if (!key || !Array.isArray(S.feed?.runs)) return [];
-  return S.feed.runs.filter(r => r.key === key).slice(0, 12);
+  return sortRunsNewestFirst(S.feed.runs.filter(r => r.key === key)).slice(0, 12);
 }
 
 function splitDevSection(markdown) {
@@ -723,8 +837,11 @@ function ensureArtifact(itemId) {
   api(`/api/artifact?id=${encodeURIComponent(itemId)}`)
     .then(data => {
       S.artifacts.set(itemId, { loading: false, error: '', data, version: item.version });
-      if (S.tab === 'inbox' && S.inbox.id === itemId) renderInbox();
-      if (S.layer.kind === 'task' && S.layer.id === itemId) renderOpenDetail();
+      // A sibling card's brief may name screenshots the open decision or task shows in its evidence gallery.
+      const shows = id => id === itemId || evidenceSiblings(itemById(id)).some(sib => sib.id === itemId);
+      if (S.tab === 'inbox' && S.inbox.id && shows(S.inbox.id)) renderInbox();
+      if (S.layer.kind === 'task' && S.layer.id && shows(S.layer.id)) renderOpenDetail();
+      else if (WINDOW_KIND === 'task' && WINDOW_ID && shows(WINDOW_ID)) renderOpenDetail();
     })
     .catch(err => {
       S.artifacts.set(itemId, { loading: false, error: err.message, data: null, version: item.version });
@@ -744,13 +861,19 @@ function renderNav() {
   if (!nav || WINDOW_KIND) return;
   const pendingCount = decisionItems().length;
   const activeGoals = S.ws.autoGoals.filter(g => g.status === 'running' || g.stage === 'prototype_gate').length;
+  // New scheduled advice surfaces from any tab; with nothing unread the badge falls back to active goals.
+  const unreadAdvice = unreadAdviceCount();
+  const advisorBadge = unreadAdvice || activeGoals;
+  const advisorBadgeLabel = unreadAdvice ? tr('advb.navAria', { n: unreadAdvice }) : String(activeGoals);
+  const badAlertCount = criticalAlerts(S.feed).length;
   preserve(nav, () => {
     nav.innerHTML = `
       <span class="brand">${BRAND}<span class="brand-name">SDLC</span></span>
       <div class="nav-items">
         ${orderedMenu().map(id => {
           const badge = id === 'inbox' && pendingCount ? `<span class="nav-count" aria-label="${pendingCount}">${pendingCount}</span>`
-            : id === 'advisors' && activeGoals ? `<span class="nav-count" aria-label="${activeGoals}">${activeGoals}</span>` : '';
+            : id === 'advisors' && advisorBadge ? `<span class="nav-count${unreadAdvice ? ' is-advice' : ''}" aria-label="${h(advisorBadgeLabel)}">${advisorBadge}</span>`
+              : id === 'automation' && badAlertCount ? `<span class="nav-count tone-risk" aria-label="${badAlertCount}">${badAlertCount}</span>` : '';
           return `<button type="button" class="nav-btn" data-testid="tab-${id}" data-action="tab" data-id="${id}"
             aria-controls="panel-${id}" ${S.tab === id ? 'aria-current="page"' : ''} title="${h(menuLabel(id))}">
             <span class="nav-icon">${icon(MENU_ICON[id], 20)}</span>
@@ -766,15 +889,21 @@ function renderNav() {
 
 function setTab(id) {
   if (!MENU_IDS.includes(id)) return;
-  const changed = S.tab !== id;
+  const prev = S.tab;
+  const changed = prev !== id;
+  const main = $('#main');
+  // Remember where the user was on the tab they leave, before its panel hides and the scroller clamps.
+  if (changed && main) S.tabScroll[prev] = main.scrollTop;
   S.tab = id;
   for (const panel of $$('.panel')) panel.hidden = panel.dataset.view !== id;
   renderCurrentPanel();
+  applyCarriedToDom();
   renderNav();
+  renderTopBanners();
   if (changed) {
-    const main = $('#main');
-    if (main) main.scrollTop = 0;
+    if (main) main.scrollTop = S.tabScroll[id] ?? 0;
     if (id === 'prototypes') void prototypeView?.refresh();
+    if (id === 'advisors' && S.briefs.loaded && Date.now() - S.briefs.fetchedAt > 30000) void loadBriefs();
   }
 }
 
@@ -800,14 +929,20 @@ function renderInbox() {
           <p>${h(tr('inbox.emptyBody'))}</p>
           <div class="actions">
             <button type="button" class="btn btn-primary" data-action="tab" data-id="board">${h(tr('inbox.goBoard'))}</button>
-            <button type="button" class="btn" data-action="tab" data-id="advisors">${h(tr('inbox.goAdvisors'))}</button>
+            <button type="button" class="btn" data-action="open-adv-goals" aria-haspopup="dialog">${h(tr('inbox.goAdvisors'))}</button>
           </div>
         </div>`;
     });
+    tellUnsent();
     return;
   }
+  const prevId = S.inbox.id;
   const current = all.find(it => it.id === S.inbox.id) || pending[0] || held[0];
   if (current) S.inbox.id = current.id;
+  if (prevId && current && current.id !== prevId) {
+    if ($('#inbox-reply-input')) $('#inbox-reply-input').value = '';
+    if ($('#inbox-ask-input')) $('#inbox-ask-input').value = '';
+  }
   ensureArtifact(current.id);
 
   if (!$('#decision', panel)) {
@@ -823,6 +958,8 @@ function renderInbox() {
   $('#inbox-head').innerHTML = viewHead('inbox', tr('inbox.title'), sub);
   renderDecisionList(pending, held);
   renderDecisionDetail(current);
+  applyCarriedToDom();
+  tellUnsent();
 }
 
 function decisionModelFor(item, { art = null, goal = null, gate = '', ticketLabel = '' } = {}) {
@@ -847,7 +984,7 @@ function renderDecisionList(pending, held) {
     const dm = decisionModelFor(it, { art, goal, gate, ticketLabel: ti?.label || '' });
     return `<li><button type="button" class="dl-item${cur ? ' is-selected' : ''}${heldFlag ? ' is-done' : ''}" data-action="select-decision" data-id="${h(it.id)}" ${cur ? 'aria-current="true"' : ''}>
       ${ti ? `<span class="dl-key">${h(ti.label)}</span>` : ''}
-      <span class="dl-title">${h(dm.listTitle)}</span>
+      <span class="dl-title"${dm.rawTitle ? ` title="${h(dm.rawTitle)}"` : ''}>${h(dm.listTitle)}</span>
       <span class="dl-meta">${h(dm.kindLabel)}</span>
     </button></li>`;
   };
@@ -950,13 +1087,14 @@ function renderDecisionDetail(item) {
   const heldFlag = isHeld(item.id);
   const activeTab = evTabs().some(([id]) => id === S.inbox.tab) ? S.inbox.tab : 'overview';
   S.inbox.tab = activeTab;
-  const hasDevInfo = Boolean(split.hasDev || item.sdlc || item.error || (dm.rawWaiting && dm.rawWaiting !== dm.askText));
+  const hasDevInfo = Boolean(split.hasDev || item.sdlc || item.error || dm.devDetails.length || (dm.rawWaiting && dm.rawWaiting !== dm.askText));
   const hasStep2 = Boolean(dm.hasCommand && (dm.suggestButtonLabel || dm.choiceButtons.length));
   const isGateAction = Boolean(goal?.stage === 'prototype_gate' || (gate && art?.sha));
   const showFixBtn = !isGateAction && !dm.choiceButtons.length && item.status === 'blocked' && !item.error;
   const hasHigherPrimary = Boolean(isGateAction || dm.hasCommand || dm.manualMessage || dm.choiceButtons.some(c => c.isPrimary));
   const fixIsPrimary = showFixBtn && !hasHigherPrimary;
   const suggestIsPrimary = !hasHigherPrimary && !showFixBtn;
+  const evImgs = evidenceFor(item);
 
   preserve(host, () => {
     host.innerHTML = `
@@ -968,7 +1106,7 @@ function renderDecisionDetail(item) {
         ${feedEntry?.chip && feedEntry.chip !== dm.modeTag ? `<span class="sep">${h(feedEntry.chip)}</span>` : ''}
         <button type="button" class="btn btn-quiet btn-inline" data-action="open-task" data-id="${h(item.id)}">${h(tr('inbox.openTask'))}</button>
       </div>
-      <h2 class="question" id="decision-q" tabindex="-1">${h(dm.headline)}</h2>
+      <h2 class="question" id="decision-q" tabindex="-1"${dm.rawTitle ? ` title="${h(dm.rawTitle)}"` : ''}>${h(dm.headline)}</h2>
       ${prototypeWorkerNotice(item)}
 
       ${dm.askText || dm.askHint ? `
@@ -982,6 +1120,8 @@ function renderDecisionDetail(item) {
         <dl class="decision-facts">
           ${dm.contextFacts.map(f => `<div class="decision-fact"><dt>${h(f.label)}</dt><dd>${h(f.text)}</dd></div>`).join('')}
         </dl>` : ''}
+
+      ${evidenceGalleryHtml(evImgs, { heading: tr('ev.title') })}
 
       ${dm.messageDraft ? renderMessageDraftCard(dm.messageDraft) : ''}
       ${dm.manualMessage ? `<p class="meta delegate-hint">${h(tr('inbox.delegateMsgHint'))}</p>` : ''}
@@ -999,6 +1139,8 @@ function renderDecisionDetail(item) {
               </dl>
             </details>` : ''}
         </div>` : ''}
+
+      ${judgeFoldHtml(item, 'decision')}
 
       ${renderTerminalCard(item, { stepped: hasStep2, primary: !isGateAction })}
 
@@ -1047,36 +1189,171 @@ function renderDecisionDetail(item) {
       ${hasDevInfo ? `
         <button type="button" class="btn btn-quiet btn-inline" data-action="dev-toggle" aria-expanded="${S.inbox.dev}" aria-controls="dev-doc">${h(tr('inbox.devBtn'))} ${icon(S.inbox.dev ? 'up' : 'down', 16)}</button>
         <div class="dev-doc doc" id="dev-doc" ${S.inbox.dev ? '' : 'hidden'}>
+          ${dm.devDetails.length ? `<dl class="decision-facts">${dm.devDetails.map(d => `<div class="decision-fact"><dt>${h(d.label)}</dt><dd class="mono">${h(d.text)}</dd></div>`).join('')}</dl>` : ''}
           ${dm.rawWaiting ? `<p class="meta mono">${h(dm.rawWaiting)}</p>` : ''}
-          ${split.hasDev ? renderMarkdown(split.dev) : (item.error || item.sdlc?.action ? `<p class="mono">${h(item.error || item.sdlc.action)}</p>` : (!dm.rawWaiting ? `<p class="mono">${h(tr('inbox.devEmpty'))}</p>` : ''))}
+          ${split.hasDev ? renderMarkdown(split.dev) : (item.error || item.sdlc?.action ? `<p class="mono">${h(item.error || item.sdlc.action)}</p>` : (!dm.rawWaiting && !dm.devDetails.length ? `<p class="mono">${h(tr('inbox.devEmpty'))}</p>` : ''))}
         </div>` : ''}
 
       <div class="tabs" role="tablist" aria-label="${h(tr('inbox.evAria'))}">
         ${evTabs().map(([id, label]) => `<button type="button" role="tab" class="tab" id="evtab-${id}" data-action="ev-tab" data-id="${id}" aria-selected="${activeTab === id}" aria-controls="ev-panel" tabindex="${activeTab === id ? 0 : -1}">${h(label)}${id === 'diff' && anns.length ? ` <span class="count">${anns.length}</span>` : ''}</button>`).join('')}
       </div>
-      <div class="ev-panel" id="ev-panel" role="tabpanel" aria-labelledby="evtab-${activeTab}">${renderEvidencePanel(item, art, docLines, anns)}</div>`;
+      <div class="ev-panel" id="ev-panel" role="tabpanel" aria-labelledby="evtab-${activeTab}">${renderEvidencePanel(item, art, docLines, anns, evImgs)}</div>`;
   });
   addCopyButtons(host, COPY_OPTS);
   hydrateEvidenceImages(host);
   if (S.inbox.composerLine != null) $('#pl-text')?.focus({ preventScroll: true });
 }
 
+/* ───────────── Evidence screenshots: gallery + lightbox ───────────── */
+// The authenticated blob URL of one evidence picture; fetched once and shared by thumbnails and the lightbox.
+function evidenceBlobUrl(id, src) {
+  const key = `${id}::${src}`;
+  const cached = S.evidenceBlobs.get(key);
+  if (cached) return Promise.resolve(cached);
+  if (S.evidenceFetches.has(key)) return S.evidenceFetches.get(key);
+  const headers = AUTH_TOKEN ? { 'X-Todo-Token': AUTH_TOKEN } : {};
+  const job = fetch(`/api/evidence?id=${encodeURIComponent(id)}&src=${encodeURIComponent(src)}`, { headers })
+    .then(res => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.blob(); })
+    .then(blob => { const url = URL.createObjectURL(blob); S.evidenceBlobs.set(key, url); return url; })
+    .finally(() => S.evidenceFetches.delete(key));
+  S.evidenceFetches.set(key, job);
+  return job;
+}
+
 function hydrateEvidenceImages(host) {
   for (const img of $$('img[data-ev-id][data-ev-src]', host)) {
     const id = img.dataset.evId, src = img.dataset.evSrc;
-    const key = `${id}::${src}`;
-    const cached = S.evidenceBlobs.get(key);
-    if (cached) { img.src = cached; continue; }
-    const headers = AUTH_TOKEN ? { 'X-Todo-Token': AUTH_TOKEN } : {};
-    fetch(`/api/evidence?id=${encodeURIComponent(id)}&src=${encodeURIComponent(src)}`, { headers })
-      .then(res => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.blob(); })
-      .then(blob => {
-        const url = URL.createObjectURL(blob);
-        S.evidenceBlobs.set(key, url);
-        if (img.isConnected) img.src = url;
-      })
-      .catch(() => { img.alt = tr('inbox.imgFail', { alt: img.alt || 'Evidence' }); });
+    const cached = S.evidenceBlobs.get(`${id}::${src}`);
+    if (cached) { if (img.getAttribute('src') !== cached) img.src = cached; continue; }
+    evidenceBlobUrl(id, src)
+      .then(url => { if (img.isConnected) img.src = url; })
+      .catch(() => {
+        img.alt = tr('inbox.imgFail', { alt: img.alt || 'Evidence' });
+        img.closest('.ev-card')?.classList.add('is-broken');
+      });
   }
+}
+
+// Items sharing this item's ticket (a decision card and its task card), so either view shows both screenshots.
+function evidenceSiblings(item) {
+  if (!item) return [];
+  const key = ticketOf(item) || item?.link?.url || '';
+  if (!key) return [];
+  return S.items.filter(it => it.id !== item.id && (ticketOf(it) || it.link?.url || '') === key);
+}
+function evidenceFor(item) {
+  if (!item) return [];
+  const sibs = evidenceSiblings(item);
+  for (const sib of sibs) if (sib.brief) ensureArtifact(sib.id);
+  return collectEvidenceItems(item, S.artifacts.get(item.id)?.data || null,
+    sibs.map(sib => ({ item: sib, art: S.artifacts.get(sib.id)?.data || null })));
+}
+
+function evidenceBadgeHtml(img) {
+  return img.badge ? `<span class="ev-badge ev-badge-${h(img.kind)}">${h(img.badge)}</span>` : '';
+}
+
+function evidenceGalleryHtml(imgs, { compact = false, heading = '' } = {}) {
+  if (!imgs?.length) return '';
+  const cards = imgs.map((img, i) => `<li><button type="button" class="ev-card" data-action="open-lightbox" data-ev-idx="${i}"
+      data-ev-id="${h(img.itemId)}" data-ev-src="${h(img.target)}" data-ev-label="${h(img.label)}" data-ev-caption="${h(img.caption)}"
+      data-ev-kind="${h(img.kind)}" data-ev-badge="${h(img.badge)}" title="${h(img.label)}" aria-label="${h(tr('ev.openAria', { label: img.caption }))}">
+      <span class="ev-frame"><img data-ev-id="${h(img.itemId)}" data-ev-src="${h(img.target)}" alt="${h(img.caption)}" loading="lazy" decoding="async">
+        ${evidenceBadgeHtml(img)}<span class="ev-zoom" aria-hidden="true">${icon('search', 16)}</span></span>
+      <span class="ev-cap">${h(img.caption)}</span>
+    </button></li>`).join('');
+  return `<section class="ev-gallery${compact ? ' is-compact' : ''}" data-testid="evidence-gallery"${heading ? ` aria-label="${h(heading)}"` : ''}>
+    ${heading ? `<h3 class="sub-title">${h(heading)} <span class="count">${imgs.length}</span></h3>` : ''}
+    <ul class="ev-grid">${cards}</ul>
+    <p class="meta ev-hint">${h(tr('ev.hint'))}</p>
+  </section>`;
+}
+
+function openEvidenceLightbox(items, index = 0) {
+  const dlg = $('#lightbox-dialog');
+  if (!dlg || !items.length) return;
+  S.lightbox = { items, index: Math.min(Math.max(0, index), items.length - 1), zoom: false };
+  renderLightbox();
+  openLayer(dlg);
+  dlg.querySelector('.lightbox-close')?.focus();
+}
+
+function lightboxStep(delta) {
+  const lb = S.lightbox;
+  if (lb.items.length < 2) return;
+  lb.index = (lb.index + delta + lb.items.length) % lb.items.length;
+  lb.zoom = false;
+  renderLightbox();
+}
+
+function lightboxToggleZoom() {
+  S.lightbox.zoom = !S.lightbox.zoom;
+  const dlg = $('#lightbox-dialog');
+  const stage = dlg && $('.lightbox-stage', dlg);
+  if (!stage) return;
+  stage.classList.toggle('is-zoomed', S.lightbox.zoom);
+  stage.scrollTop = 0; stage.scrollLeft = 0;
+  const btn = $('[data-testid="lightbox-zoom"]', dlg);
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(S.lightbox.zoom));
+    $('span', btn).textContent = tr(S.lightbox.zoom ? 'lightbox.fit' : 'lightbox.actual');
+  }
+}
+
+function renderLightbox() {
+  const dlg = $('#lightbox-dialog');
+  if (!dlg) return;
+  const { items, index, zoom } = S.lightbox;
+  const img = items[index];
+  if (!img) { dlg.innerHTML = ''; return; }
+  const many = items.length > 1;
+  dlg.innerHTML = `<div class="lightbox-shell">
+    <header class="lightbox-head">
+      <div class="lightbox-titles">
+        ${evidenceBadgeHtml(img)}
+        <h2 id="lightbox-title" class="lightbox-title" title="${h(img.label)}">${h(img.caption)}</h2>
+        ${many ? `<span class="lightbox-count mono" aria-label="${h(tr('lightbox.countAria', { n: index + 1, total: items.length }))}">${index + 1} / ${items.length}</span>` : ''}
+      </div>
+      <div class="lightbox-tools">
+        <button type="button" class="btn btn-quiet" data-testid="lightbox-zoom" data-action="lightbox-zoom" aria-pressed="${zoom}">${icon('search', 16)}<span>${h(tr(zoom ? 'lightbox.fit' : 'lightbox.actual'))}</span></button>
+        <button type="button" class="icon-btn lightbox-close" data-action="close-layer" aria-label="${h(tr('lightbox.close'))}">${icon('x', 20)}</button>
+      </div>
+    </header>
+    <div class="lightbox-body">
+      ${many ? `<button type="button" class="icon-btn lightbox-nav is-prev" data-action="lightbox-prev" aria-label="${h(tr('lightbox.prev'))}"><span aria-hidden="true">←</span></button>` : ''}
+      <div class="lightbox-stage${zoom ? ' is-zoomed' : ''}" data-testid="lightbox-stage">
+        <img class="lightbox-img" data-action="lightbox-zoom" alt="${h(img.caption)}" hidden>
+        <p class="lightbox-status meta" role="status">${h(tr('lightbox.loading'))}</p>
+      </div>
+      ${many ? `<button type="button" class="icon-btn lightbox-nav is-next" data-action="lightbox-next" aria-label="${h(tr('lightbox.next'))}"><span aria-hidden="true">→</span></button>` : ''}
+    </div>
+    ${many ? `<ol class="lightbox-strip" aria-label="${h(tr('lightbox.stripAria'))}">${items.map((it, i) => `<li><button type="button" class="lightbox-pill${i === index ? ' is-current' : ''}" data-action="lightbox-jump" data-ev-idx="${i}" ${i === index ? 'aria-current="true"' : ''} title="${h(it.label)}">${it.badge ? `<b>${h(it.badge)}</b>` : ''}<span>${h(it.caption)}</span></button></li>`).join('')}</ol>` : ''}
+    <p class="meta lightbox-keys">${h(tr(many ? 'lightbox.keys' : 'lightbox.keysOne'))}</p>
+  </div>`;
+  const el = $('.lightbox-img', dlg);
+  const status = $('.lightbox-status', dlg);
+  const show = url => {
+    if (S.lightbox.items[S.lightbox.index] !== img || !el.isConnected) return;
+    el.addEventListener('load', () => { el.hidden = false; status.hidden = true; }, { once: true });
+    el.addEventListener('error', () => { status.textContent = tr('lightbox.error'); }, { once: true });
+    el.src = url;
+  };
+  const cached = S.evidenceBlobs.get(`${img.itemId}::${img.target}`);
+  if (cached) show(cached);
+  else evidenceBlobUrl(img.itemId, img.target).then(show).catch(err => {
+    if (S.lightbox.items[S.lightbox.index] !== img || !status.isConnected) return;
+    status.textContent = tr('lightbox.errorDetail', { err: err?.message || err });
+    status.classList.add('tone-risk');
+  });
+}
+
+// Evidence cards from the gallery a clicked card belongs to, in on-screen order.
+function lightboxItemsFrom(card) {
+  const gallery = card.closest('.ev-gallery') || card.parentElement;
+  return $$('.ev-card[data-action="open-lightbox"]', gallery).map(b => ({
+    itemId: b.dataset.evId, target: b.dataset.evSrc, label: b.dataset.evLabel || '',
+    caption: b.dataset.evCaption || b.dataset.evLabel || '', kind: b.dataset.evKind || 'capture', badge: b.dataset.evBadge || '',
+  }));
 }
 
 function renderEmbeddedCmdBox(item) {
@@ -1128,7 +1405,7 @@ function renderAskBox(item) {
   if (!entry.loaded && !entry.loading) void ensureAsk(item.id);
   const msgs = entry.messages || [];
   return `
-    ${msgs.length || entry.streaming ? `<div class="ask-log">
+    ${msgs.length || entry.streaming ? `<div class="ask-log" data-scroll-keep="ask-log">
       ${msgs.map(m => `<div class="ask-msg${m.role === 'you' || m.role === 'user' ? ' you' : ''}"><p class="meta">${m.role === 'you' || m.role === 'user' ? h(tr('inbox.you')) : `${h(m.engine || 'AI')}${m.seconds ? ` · ${h(tr('inbox.sec', { n: m.seconds }))}` : ''}`}</p><div class="doc">${renderMarkdown(m.text)}</div>${m.read?.length ? `<p class="meta">${h(tr('inbox.readFiles', { files: m.read.join(', ') }))}</p>` : ''}</div>`).join('')}
       ${entry.streaming ? `<div class="ask-msg"><p class="chat-step"><span class="ph-dot col-working is-pulse" aria-hidden="true"></span>${h(stepLabel(entry.step))}</p>${entry.text ? `<div class="doc">${renderMarkdown(entry.text)}</div>` : ''}</div>` : ''}
     </div>` : ''}
@@ -1140,7 +1417,7 @@ function renderAskBox(item) {
     </form>`;
 }
 
-function renderEvidencePanel(item, art, docLines, anns) {
+function renderEvidencePanel(item, art, docLines, anns, evImgs = []) {
   const runs = feedRunsFor(item);
   switch (S.inbox.tab) {
     case 'metrics': {
@@ -1186,11 +1463,10 @@ function renderEvidencePanel(item, art, docLines, anns) {
     }
     case 'overview':
     case 'checks': {
-      const imgs = art?.markdown ? evidenceLinks(glanceOf(art.markdown)?.fields?.evidence) : [];
       if (art?.markdown) {
-        return `
-          ${imgs.length ? `<div class="evidence-grid">${imgs.map(img => `<figure><img data-ev-id="${h(item.id)}" data-ev-src="${h(img.target)}" alt="${h(img.label)}"><figcaption>${h(img.label)}</figcaption></figure>`).join('')}</div>` : ''}
-          <div class="doc">${renderMarkdown(splitDevSection(art.markdown).plain)}</div>`;
+        // The clickable gallery above the actions already shows these screenshots; drop the dead-text Evidence line.
+        const plain = splitDevSection(art.markdown).plain;
+        return `<div class="doc">${renderMarkdown(evImgs.length ? stripAtAGlanceEvidenceLine(plain) : plain)}</div>`;
       }
       const notes = Array.isArray(item.notes) ? item.notes.filter(Boolean) : [];
       if (notes.length) {
@@ -1276,6 +1552,8 @@ function workingActivityOf(item) {
 
 function cleanTitle(item, ti) {
   const raw = String(item?.title || '');
+  // Factory-fix cards carry raw diagnostics; show the plain sentence (callers keep `raw` in the title tooltip).
+  if (FACTORY_FIX_TAG_RX.test(raw.trim())) return cleanDecisionTitle(raw, ti?.label || '', L()).text;
   if (!ti?.label) return raw;
   const escaped = ti.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const stripped = raw.replace(new RegExp(`^\\[${escaped}\\]\\s*`), '');
@@ -1296,9 +1574,12 @@ function phaseRailHtml(phase, compact = false) {
   return `<div class="phase-rail${compact ? ' phase-rail-sm' : ''}" role="img" aria-label="${h(label)}" title="${h(label)}">${segs}</div>`;
 }
 
-function sortLiveFirst(list) {
-  return [...list].sort((a, b) => Number(workingActivityOf(b).live) - Number(workingActivityOf(a).live));
+function priorityCtx(item) {
+  const feedEntry = feedEntryOf(S.feed, [item]);
+  return { live: workingActivityOf(item).live, phase: phaseOf(item), feedEntry, hasGate: Boolean(gateOf(item)) };
 }
+const sortByPriority = list => sortTasksByPriority(list, priorityCtx);
+const sortDone = list => sortDoneNewestFirst(list, item => feedEntryOf(S.feed, [item]));
 
 function renderBoardBar(allOpen, mode) {
   const cur = S.board.phaseFilter || 'all';
@@ -1315,15 +1596,16 @@ function renderBoardBar(allOpen, mode) {
       <span>${h(label)}</span><span class="count">${count}</span>
     </button>`;
   return `<div class="board-bar">
+    ${mode === 'kanban' ? `<div class="seg board-group-switch" role="group" aria-label="${h(tr('board.groupAria'))}">
+      <button type="button" class="seg-btn" data-testid="kanban-group-status" data-action="kanban-group" data-id="status" aria-pressed="${group === 'status'}">${h(tr('board.groupStatus'))}</button>
+      <button type="button" class="seg-btn" data-testid="kanban-group-stage" data-action="kanban-group" data-id="stage" aria-pressed="${group === 'stage'}">${h(tr('board.groupStage'))}</button>
+    </div>` : ''}
     <div class="phase-filter" role="group" aria-label="${h(tr('board.filterAria'))}">
       ${btn('all', tr('board.filterAll'), allOpen.length)}
       ${btn('working', tr('board.filterRunning'), liveCount, `col-working${liveCount ? ' is-pulse' : ''}`)}
       ${SDLC_PHASES.map(p => btn(p, phaseLabelOf(p), counts[p], `phase-${p}`)).join('')}
     </div>
-    ${mode === 'kanban' ? `<div class="seg board-group-switch" role="group" aria-label="${h(tr('board.groupAria'))}">
-      <button type="button" class="seg-btn" data-testid="kanban-group-status" data-action="kanban-group" data-id="status" aria-pressed="${group === 'status'}">${h(tr('board.groupStatus'))}</button>
-      <button type="button" class="seg-btn" data-testid="kanban-group-stage" data-action="kanban-group" data-id="stage" aria-pressed="${group === 'stage'}">${h(tr('board.groupStage'))}</button>
-    </div>` : ''}
+    <p class="board-sort meta" data-testid="board-sort" title="${h(tr('board.priorityOrderTitle'))}">${h(tr('board.priorityOrder'))}</p>
   </div>`;
 }
 
@@ -1336,10 +1618,10 @@ function renderBoard() {
   const filter = S.board.phaseFilter || 'all';
   const match = it => filter === 'all' ? true : filter === 'working' ? workingActivityOf(it).live : phaseOf(it) === filter;
   const filtered = {
-    needs: sortLiveFirst(raw.needs.filter(match)),
-    working: sortLiveFirst(raw.working.filter(match)),
-    others: raw.others.filter(match),
-    done: filter === 'all' ? raw.done : [],
+    needs: sortByPriority(raw.needs.filter(match)),
+    working: sortByPriority(raw.working.filter(match)),
+    others: sortByPriority(raw.others.filter(match)),
+    done: filter === 'all' ? sortDone(raw.done) : [],
   };
   const mode = S.ws.prefs.boardView || 'kanban';
   const group = S.board.kanbanGroup || 'status';
@@ -1391,12 +1673,13 @@ function renderWorkingColumnCards(working) {
 }
 
 function renderKanban({ needs, working, others, done }) {
+  const doneEmpty = (S.board.phaseFilter || 'all') !== 'all' ? tr('board.empty.doneFiltered') : tr('board.empty.done');
   const hasLiveWorking = working.some(it => workingActivityOf(it).live);
   const cols = [
     ['needs', tr('board.col.needs'), needs, tr('board.empty.needs')],
     ['working', tr('board.col.working'), working, tr('board.empty.working')],
     ['others', tr('board.col.others'), others, tr('board.empty.others')],
-    ['done', tr('board.col.done'), done.slice(0, 20), tr('board.empty.done')],
+    ['done', tr('board.col.done'), done.slice(0, 20), doneEmpty],
   ];
   return `<div class="kanban" role="region" aria-label="${h(tr('board.kanbanStatusAria'))}">${cols.map(([id, label, list, empty]) => `
     <section class="kcol kcol-${id}" aria-labelledby="kcol-${id}">
@@ -1416,9 +1699,9 @@ function renderStageKanban(openFiltered, done) {
     if (p in byStage) byStage[p].push(it);
     else general.push(it);
   }
-  const rest = [...general, ...done.slice(0, 20)];
+  const rest = [...sortByPriority(general), ...done.slice(0, 20)];
   return `<div class="kanban kanban-stages" role="region" aria-label="${h(tr('board.kanbanStageAria'))}">${SDLC_PHASES.map((p, idx) => {
-    const list = sortLiveFirst(byStage[p]);
+    const list = sortByPriority(byStage[p]);
     const hasLive = list.some(it => workingActivityOf(it).live);
     return `<section class="kcol kcol-${p}" aria-labelledby="kcol-stage-${p}">
       <h2 class="kcol-head" id="kcol-stage-${p}">
@@ -1435,6 +1718,13 @@ function renderStageKanban(openFiltered, done) {
   </details>` : ''}`;
 }
 
+const KSEP = '<span class="sep" aria-hidden="true"></span>';
+function originBadgeHtml(feedEntry) {
+  return feedEntry?.origin === 'self-discovered'
+    ? `<span class="badge badge-origin" title="${h(tr('board.originTitle'))}">${h(tr('board.originDiscovered'))}</span>`
+    : '';
+}
+
 function kanbanCard(item, colId, inStageView = false) {
   const ti = ticketInfoOf(item);
   const meta = itemPlanMeta(item);
@@ -1449,13 +1739,12 @@ function kanbanCard(item, colId, inStageView = false) {
     : colId === 'others' ? ' is-others'
     : SDLC_PHASES.includes(phase) ? ` is-phase-${phase}` : '';
   const phaseLabel = phaseLabelOf(phase);
-  const phaseIdx = SDLC_PHASES.indexOf(phase);
   const showChip = feedEntry?.chip && feedEntry.chip !== phaseLabel;
   const serviceLabel = feedEntry?.service || (item.project ? item.project.split(/[\\/]/).pop() : '');
   const turn = turnOf(item);
   const metaHtml = meta
-    ? `<span>${h(handleOf(meta.lead))}</span><span>·</span><span class="mono">${h(meta.model)}</span><span>·</span><span class="mono">${h(meta.ratio)}</span>`
-    : [serviceLabel ? `<span>${h(serviceLabel)}</span>` : '', turn.kind === 'handoff' ? `<span>${h(tr('board.handoffWait'))}</span>` : ''].filter(Boolean).join('<span>·</span>');
+    ? `<span>${h(handleOf(meta.lead))}</span>${KSEP}<span class="mono">${h(meta.model)}</span>${KSEP}<span class="mono">${h(meta.ratio)}</span>`
+    : [serviceLabel ? `<span>${h(serviceLabel)}</span>` : '', turn.kind === 'handoff' ? `<span>${h(tr('board.handoffWait'))}</span>` : ''].filter(Boolean).join(KSEP);
   const topHtml = [
     inStageView
       ? (colId === 'needs' && !blocked ? `<span class="badge badge-accent">${h(tr('board.badgeNeeds'))}</span>` : colId === 'others' ? `<span class="phase-pill phase-others">${h(tr('board.badgeOthers'))}</span>` : '')
@@ -1463,7 +1752,6 @@ function kanbanCard(item, colId, inStageView = false) {
     blocked ? `<span class="phase-pill phase-blocked">${h(tr('board.badgeBlocked'))}</span>` : '',
     showChip ? `<span class="badge mono">${h(feedEntry.chip)}</span>` : '',
     meta?.goal ? `<span class="badge badge-accent">${h(tr('board.goalTag', { stage: stageDisplay(meta.goal.stage).shortLabel }))}</span>` : '',
-    !inStageView && phaseIdx >= 0 ? `<span class="phase-step mono">${phaseIdx + 1}/5</span>` : '',
   ].filter(Boolean).join('');
   return `<li class="kcard${stateClass}${S.board.newIds.has(item.id) ? ' is-new' : ''}">
     ${topHtml ? `<div class="kcard-top">${topHtml}</div>` : ''}
@@ -1473,7 +1761,7 @@ function kanbanCard(item, colId, inStageView = false) {
     ${metaHtml ? `<div class="kcard-meta">${metaHtml}</div>` : ''}
     ${meta ? `<progress class="meter" value="${meta.pct}" max="100" aria-label="${h(tr('board.progressAria', { pct: meta.pct }))}"></progress>` : ''}
     <div class="kcard-foot">
-      ${ti ? ticketAnchorHtml(ti) : `<span class="meta mono">${h(item.id)}</span>`}
+      <span class="kcard-ids">${ti ? ticketAnchorHtml(ti) : `<span class="meta mono">${h(item.id)}</span>`}${originBadgeHtml(feedEntry)}</span>
       ${colId === 'needs' ? `<button type="button" class="btn btn-quiet" data-action="goto-decision" data-id="${h(item.id)}">${h(tr('board.openDecision'))}</button>` : ''}
     </div>
   </li>`;
@@ -1514,6 +1802,7 @@ function boardRow(item) {
         <span class="phase-pill phase-${phase}">${h(phaseLabelOf(phase))}</span>
         ${blocked ? `<span class="phase-pill phase-blocked">${h(tr('board.badgeBlocked'))}</span>` : ''}
         ${phaseRailHtml(phase, true)}
+        ${originBadgeHtml(feedEntry)}
         ${act.live
           ? `<span class="live-chip" title="${h(act.text)}"><span class="ph-dot col-working is-pulse" aria-hidden="true"></span><span class="live-chip-text">${h(act.text)}</span></span>`
           : `<span class="row-meta">${meta ? `${h(handleOf(meta.lead))} · ${h(meta.model)} · ${h(meta.ratio)}` : h(feedEntry?.service || (item.project ? item.project.split(/[\\/]/).pop() : tr('board.personal')))}</span>`}
@@ -1527,52 +1816,879 @@ function boardRow(item) {
 }
 
 /* ───────────── Tab 3: Advisors · #goals Full-Auto · Group Chat ───────────── */
+/* ───────────── Tab 3: Advisors · proactive briefs (Split Desk Reader) ─────────────
+   Advisors check the board, the knowledge base and the project folders on a schedule (/api/advisor-briefs) and
+   leave advice only when they find something grounded. The list sits in a sticky left desk; the right canvas
+   reads one brief. #goals, direct questions and the check settings live behind named drawers. */
+const BRIEF_SCHEDULES = ['weekday', 'every4h', 'morning', 'manual'];
+const BRIEF_PRI = { urgent: 0, suggestion: 1, fyi: 2 };
+const BRIEF_SOURCES = ['knowledge', 'tickets', 'projects'];
+const BRIEF_KINDS = ['memory', 'ticket', 'code'];
+const BRIEF_POLL_MS = 60000;
+const briefData = () => S.briefs.data;
+const briefAdvices = () => S.briefs.data?.advices || [];
+const adviceById = id => briefAdvices().find(a => a.id === id) || null;
+const liveAdvices = () => briefAdvices().filter(a => a.status !== 'resolved');
+const unreadAdviceCount = () => briefAdvices().filter(a => a.status === 'unread').length;
+const briefPri = a => (a?.priority in BRIEF_PRI ? a.priority : 'suggestion');
+const briefText = text => h(text).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\n/g, '<br>');
+const briefHeaders = () => ({ 'Content-Type': 'application/json', ...(AUTH_TOKEN ? { 'X-Todo-Token': AUTH_TOKEN } : {}) });
+
+function followState(id) {
+  let st = S.briefs.follow.get(id);
+  if (!st) {
+    st = { open: false, sending: false, abort: null, q: '', step: null, text: '', error: '', lastQ: '', draft: '' };
+    S.briefs.follow.set(id, st);
+  }
+  return st;
+}
+
+function normalizeBriefs(raw) {
+  const data = raw && typeof raw === 'object' ? raw : {};
+  const cfg = data.config && typeof data.config === 'object' ? data.config : {};
+  const scan = data.lastScan && typeof data.lastScan === 'object' ? data.lastScan : {};
+  const list = value => (Array.isArray(value) ? value : []);
+  return {
+    config: {
+      enabled: cfg.enabled === true,
+      schedule: BRIEF_SCHEDULES.includes(cfg.schedule) ? cfg.schedule : 'weekday',
+      advisorMode: cfg.advisorMode === 'custom' ? 'custom' : 'all',
+      selectedAdvisors: list(cfg.selectedAdvisors),
+      sources: Object.fromEntries(BRIEF_SOURCES.map(k => [k, cfg.sources?.[k] !== false])),
+      enabledProjects: list(cfg.enabledProjects),
+    },
+    lastScan: { ...scan, at: typeof scan.at === 'string' ? scan.at : '', advised: list(scan.advised), silent: list(scan.silent), failed: list(scan.failed), checked: list(scan.checked) },
+    advices: list(data.advices).filter(a => a && typeof a.id === 'string').map(a => ({
+      ...a,
+      evidence: list(a.evidence),
+      recommendations: list(a.recommendations),
+      followUps: list(a.followUps),
+      read: list(a.read),
+    })),
+    engines: list(data.engines),
+    off: typeof data.off === 'string' ? data.off : '',
+    error: typeof data.error === 'string' ? data.error : '',
+    projects: list(data.projects).filter(p => p && typeof p.path === 'string'),
+    nextRunAt: typeof data.nextRunAt === 'string' ? data.nextRunAt : '',
+    busy: data.busy === true,
+  };
+}
+
+function renderBriefViews() {
+  if (WINDOW_KIND) return;
+  renderNav();
+  if (S.tab === 'advisors') renderAdvisors();
+  const dlg = activeDetailDialog();
+  if (dlg && (S.layer.kind === 'adv-settings' || S.layer.kind === 'adv-evidence')) renderActiveLayer(dlg);
+}
+
+async function loadBriefs() {
+  if (WINDOW_KIND) return;
+  // A change that lands during a fetch is fetched again afterwards, not dropped.
+  if (S.briefs.loading) { S.briefs.again = true; return; }
+  S.briefs.loading = true;
+  S.briefs.again = false;
+  try {
+    const data = await api('/api/advisor-briefs');
+    // A running stream owns the list until its done event; the next refresh picks up the rest.
+    if (!S.briefs.scanning) S.briefs.data = normalizeBriefs(data);
+    S.briefs.error = '';
+  } catch (err) {
+    S.briefs.error = err.message;
+  } finally {
+    S.briefs.loading = false;
+    S.briefs.loaded = true;
+    S.briefs.fetchedAt = Date.now();
+  }
+  renderBriefViews();
+  applyCarriedFollows();
+  if (S.briefs.again) void loadBriefs();
+}
+
+function briefDayLabel(iso, { bare = false } = {}) {
+  const date = new Date(iso);
+  if (!iso || Number.isNaN(date.getTime())) return '';
+  const time = timeShort(date);
+  const day = new Date(date); day.setHours(0, 0, 0, 0);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const diff = Math.round((day - today) / 86400000);
+  if (diff === 0) return bare ? time : tr('advb.today', { t: time });
+  if (diff === 1) return tr('advb.tomorrow', { t: time });
+  return tr('advb.onDay', { m: date.getMonth() + 1, d: date.getDate(), t: time });
+}
+
+function briefActiveIds() {
+  const all = S.ws.advisors.map(a => a.id);
+  const cfg = briefData()?.config;
+  return cfg?.advisorMode === 'custom' ? all.filter(id => cfg.selectedAdvisors.includes(id)) : all;
+}
+const briefSourceCount = () => BRIEF_SOURCES.filter(k => briefData()?.config.sources[k]).length;
+
+function advisorBriefStatus(id) {
+  const d = briefData();
+  if (!briefActiveIds().includes(id)) return 'off';
+  if (liveAdvices().some(a => a.advisorId === id)) return 'advice';
+  if (d?.lastScan.failed.some(f => f?.advisorId === id)) return 'failed';
+  if (d?.lastScan.silent.some(s => s?.advisorId === id)) return 'silent';
+  return 'pending';
+}
+
+function sortAdvices(list) {
+  return [...list].sort((a, b) =>
+    (a.status === 'snoozed') - (b.status === 'snoozed')
+    || (b.fresh ? 1 : 0) - (a.fresh ? 1 : 0)
+    || BRIEF_PRI[briefPri(a)] - BRIEF_PRI[briefPri(b)]
+    || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+}
+
+function adviceGroups() {
+  const all = sortAdvices(liveAdvices());
+  return [
+    ['urgent', all.filter(a => briefPri(a) === 'urgent' && a.status !== 'snoozed')],
+    ['suggest', all.filter(a => briefPri(a) !== 'urgent' && a.status !== 'snoozed')],
+    ['later', all.filter(a => a.status === 'snoozed')],
+  ].filter(([, list]) => list.length);
+}
+// The ids in the order the desk lists them, so arrow keys and "resolve, then next" follow what the user sees.
+const adviceOrder = () => adviceGroups().flatMap(([, list]) => list.map(a => a.id));
+
+function briefStatusLine() {
+  const d = briefData();
+  if (S.briefs.scanning) return tr('advb.statusScanning', { n: S.briefs.progress.total || briefActiveIds().length, s: briefSourceCount() });
+  if (!d) return S.briefs.error ? tr('advb.loadErr', { err: S.briefs.error }) : tr('advb.loading');
+  if (d.busy) return tr('advb.statusBusy');
+  const scan = d.lastScan;
+  const base = scan.at
+    ? tr('advb.statusLine', { at: briefDayLabel(scan.at, { bare: true }), n: liveAdvices().length, s: scan.silent.length })
+    : tr('advb.statusNone');
+  if (!d.config.enabled) return base + tr('advb.statusOff');
+  if (d.config.schedule === 'manual') return base + tr('advb.statusManual');
+  return d.nextRunAt ? base + tr('advb.statusNext', { when: briefDayLabel(d.nextRunAt) }) : base;
+}
+
+function briefProgressLine() {
+  const p = S.briefs.progress;
+  if (!p.current) return tr('advb.progressStart');
+  return tr('advb.progress', { who: handleOf(p.current), step: stepLabel(p.step), n: Math.min(p.total || 1, p.done + 1), total: p.total || 1 });
+}
+
+/* Small pieces shared by the desk, the reader and the drawers. */
+function advAutoSwitch(where) {
+  const d = briefData();
+  const on = Boolean(d?.config.enabled);
+  return `<button type="button" class="adv-auto" role="switch" aria-checked="${on}" data-action="advb-auto" data-id="${where}" ${d ? '' : 'aria-disabled="true"'}>
+    <span>${h(tr('advb.autoSwitch'))}</span><span class="switch" aria-hidden="true"></span></button>`;
+}
+
+function advScanButton(where, label = tr('advb.scan')) {
+  if (S.briefs.scanning) {
+    return `<button type="button" class="btn" data-action="advb-scan-stop" data-id="${where}">${icon('pause', 18)}<span>${h(tr('stop'))}</span></button>`;
+  }
+  const d = briefData();
+  const blocked = !d || d.busy || !d.engines.length;
+  return `<button type="button" class="btn btn-primary" data-action="advb-scan" data-id="${where}" ${blocked ? 'aria-disabled="true"' : ''}>
+    ${icon(d?.busy ? 'rotate' : 'play', 18)}<span>${h(d?.busy ? tr('advb.scanning') : label)}</span></button>`;
+}
+
+function advHeaderButtons() {
+  const d = briefData();
+  const n = briefActiveIds().length;
+  let summary = tr('advb.settingsBtn');
+  if (d) {
+    const who = d.config.advisorMode === 'custom' ? tr('advb.whoPicked', { n }) : tr('advb.whoAll', { n });
+    const sched = d.config.enabled ? tr(`advb.sched.${d.config.schedule}`) : tr('advb.autoOffShort');
+    summary = tr('advb.settingsSum', { sched, who, s: briefSourceCount() });
+  }
+  const goals = S.ws.autoGoals.filter(g => g.stage !== 'completed').length;
+  return `<button type="button" class="btn btn-quiet adv-sched-sum" data-action="open-adv-settings" aria-haspopup="dialog" aria-label="${h(tr('advb.settingsBtn'))} · ${h(summary)}">
+      ${icon('sliders', 18)}<span class="adv-long tnum">${h(summary)}</span><span class="adv-short">${h(tr('advb.settingsBtn'))}</span></button>
+    <button type="button" class="btn btn-quiet" data-action="open-adv-goals" aria-haspopup="dialog">
+      ${icon('automation', 18)}<span>${h(tr('advb.goalsBtn'))}</span>${goals ? `<span class="count">${goals}</span>` : ''}</button>
+    <button type="button" class="btn btn-quiet" data-action="open-adv-ask" aria-haspopup="dialog">${icon('comment', 18)}<span>${h(tr('advb.askBtn'))}</span></button>`;
+}
+
+function advNoCliHint() {
+  const d = briefData();
+  if (!d) return '';
+  if (d.off === 'invalid') return `<p class="adv-note" role="note">${icon('alert', 18)}<span>${h(tr('advb.offInvalid', { err: d.error || '' }))}</span></p>`;
+  if (!d.engines.length) return `<p class="adv-note" role="note">${icon('alert', 18)}<span>${h(tr('advb.noCli'))}</span></p>`;
+  return '';
+}
+
+function advRoster() {
+  const items = S.ws.advisors.map(a => {
+    const st = advisorBriefStatus(a.id);
+    const inner = `<span class="dot adv-st-${st}" aria-hidden="true"></span>${h(a.handle)}<span class="vh"> ${h(advName(a))}, ${h(tr(`advb.st.${st}`))}</span>`;
+    return st === 'advice'
+      ? `<li><button type="button" class="adv-rost is-advice" data-action="advb-roster" data-id="${h(a.id)}">${inner}</button></li>`
+      : `<li class="adv-rost adv-rost-${st}">${inner}</li>`;
+  }).join('');
+  const legend = ['advice', 'silent', 'pending', 'off'].map(st =>
+    `<span><span class="dot adv-st-${st}" aria-hidden="true"></span>${h(tr(`advb.st.${st}`))}</span>`).join('');
+  return `<ul class="adv-roster" aria-label="${h(tr('advb.rosterAria'))}">${items}</ul><p class="meta adv-legend" aria-hidden="true">${legend}</p>`;
+}
+
+// The task link outlives the reading status: resolving and reopening, or snoozing and waking, keeps it.
+const adviceInTodo = a => Boolean(a?.todoItemId) || a?.status === 'addedToTodo';
+// The board item an advice made: the one whose history names advice:<id> (a rename or a move changes its id, not
+// that event), else the item its todoItemId still names.
+function linkedTodoItem(a) {
+  if (!a?.id) return null;
+  const ref = `advice:${a.id}`;
+  return S.items.find(item => (item.events || []).some(e => String(e?.what || '') === ref)) || (a.todoItemId ? itemById(a.todoItemId) : null);
+}
+
+function advRow(a) {
+  const cur = a.id === S.briefs.selected;
+  const target = [a.ticketKey, a.project].filter(Boolean).join(' · ');
+  const tail = [target, adviceInTodo(a) ? tr('advb.addedTag') : '', a.fresh ? tr('advb.new') : ''].filter(Boolean).join(' · ');
+  const when = briefDayLabel(a.createdAt, { bare: true });
+  return `<li><button type="button" class="adv-row${a.status === 'unread' ? ' is-unread' : ''}" data-action="advb-select" data-id="${h(a.id)}" aria-current="${cur}">
+    <span class="adv-row-meta"><span class="dot adv-pri-${briefPri(a)}" aria-hidden="true"></span><b>${h(handleOf(a.advisorId))}</b>${a.category ? `<span>${h(a.category)}</span>` : ''}${when ? `<time class="tnum" datetime="${h(a.createdAt)}">${h(when)}</time>` : ''}${a.status === 'unread' ? `<span class="adv-unread" aria-hidden="true"></span><span class="vh">${h(tr('advb.unread'))}</span>` : ''}</span>
+    <span class="adv-row-head">${briefText(a.headline)}</span>
+    ${tail ? `<span class="adv-row-tgt">${h(tail)}</span>` : ''}
+  </button></li>`;
+}
+
+function advQuietFold() {
+  const d = briefData();
+  const scan = d.lastScan;
+  const done = briefAdvices().filter(a => a.status === 'resolved');
+  const at = scan.at ? briefDayLabel(scan.at, { bare: true }) : '';
+  const silent = scan.silent.length
+    ? `<ul class="adv-quiet-list">${scan.silent.map(s => `<li><span class="adv-who"><span class="dot adv-st-silent" aria-hidden="true"></span><b>${h(handleOf(s.advisorId))}</b></span><span class="adv-q-text">${h(s.note || tr('advb.silentDefault'))}</span></li>`).join('')}</ul>`
+    : `<p class="meta">${h(scan.at ? tr('advb.quietSilentNone') : tr('advb.statusNone'))}</p>`;
+  const failed = scan.failed.length
+    ? `<h3 class="adv-bh">${h(tr('advb.failedTitle'))}</h3><ul class="adv-quiet-list">${scan.failed.map(f => `<li><span class="adv-who"><span class="dot adv-st-failed" aria-hidden="true"></span><b>${h(f.advisorId && f.advisorId !== '*' ? handleOf(f.advisorId) : tr('advb.allAdvisors'))}</b></span><span class="adv-q-text">${h(chatErrorText(f))}</span></li>`).join('')}</ul>`
+    : '';
+  const resolved = done.length
+    ? `<ul class="adv-quiet-list">${done.map(a => `<li><span class="adv-who"><b>${h(handleOf(a.advisorId))}</b></span><span class="adv-q-text">${briefText(a.headline)}</span>
+        <button type="button" class="btn btn-quiet" data-action="advb-reopen" data-id="${h(a.id)}">${h(tr('advb.reopen'))}</button></li>`).join('')}</ul>`
+    : `<p class="meta">${h(tr('advb.doneNone'))}</p>`;
+  return `<details class="adv-quiet" data-keep="adv-quiet" ${S.open.has('adv-quiet') ? 'open' : ''}>
+    <summary><span class="tnum">${h(tr('advb.quietSum', { s: scan.silent.length, d: done.length }))}${scan.failed.length ? ` · ${h(tr('advb.failedSum', { n: scan.failed.length }))}` : ''}</span><span class="chev" aria-hidden="true">${icon('down', 18)}</span></summary>
+    <div class="adv-quiet-body">
+      <h3 class="adv-bh">${h(at ? tr('advb.quietSilentTitle', { at }) : tr('advb.quietSilentTitleNone'))}</h3>${silent}
+      ${failed}
+      <h3 class="adv-bh">${h(tr('advb.doneTitle'))}</h3>${resolved}
+    </div>
+  </details>`;
+}
+
+function advEvidenceCards(a) {
+  return `<ul class="adv-ev-cards">${a.evidence.map((e, i) => {
+    const kind = BRIEF_KINDS.includes(e?.kind) ? e.kind : 'code';
+    const lines = String(e?.snippet || '').split('\n');
+    const at = Array.isArray(e?.hl) && e.hl.length && e.line ? e.hl[0] - e.line : 0;
+    const peek = String(lines[at] ?? lines[0] ?? '').trim();
+    const loc = e?.path ? `${e.path}${e.line ? `:${e.line}` : ''}` : '';
+    const label = e?.label || loc || tr('advb.ev.title');
+    return `<li class="adv-ev">
+      <span class="adv-tag adv-kind">${h(tr(`advb.kind.${kind}`))}</span>
+      <span class="adv-ev-main"><span class="adv-ev-label">${h(label)}</span>${loc ? `<code class="adv-ev-path">${h(loc)}</code>` : ''}${peek ? `<code class="adv-ev-peek">${h(peek)}</code>` : ''}</span>
+      <button type="button" class="btn btn-quiet adv-ev-open" data-action="advb-evidence" data-id="${h(a.id)}" data-opt="${i}" aria-haspopup="dialog" aria-label="${h(tr('advb.sourceAria', { label }))}">${icon('eye', 18)}<span>${h(tr('advb.source'))}</span></button>
+    </li>`;
+  }).join('')}</ul>`;
+}
+
+function advActions(a) {
+  const st = followState(a.id);
+  const snoozed = a.status === 'snoozed';
+  const linked = linkedTodoItem(a);
+  const todo = adviceInTodo(a)
+    ? linked
+      ? `<button type="button" class="btn btn-strong" data-action="open-task" data-id="${h(linked.id)}" aria-label="${h(tr('advb.inTodoOpen'))}">${icon('check', 18)}<span>${h(tr('advb.inTodo'))}</span></button>`
+      : `<button type="button" class="btn btn-strong" aria-disabled="true">${icon('check', 18)}<span>${h(tr('advb.inTodo'))}</span></button>`
+    : `<button type="button" class="btn btn-strong" data-action="advb-todo" data-id="${h(a.id)}" ${S.briefs.pending.has(a.id) ? 'aria-disabled="true"' : ''}>${icon('plus', 18)}<span>${h(tr('advb.toTodo'))}</span></button>`;
+  return `<div class="adv-acts" role="group" aria-label="${h(tr('advb.actsAria'))}">
+    ${todo}
+    <button type="button" class="btn" data-action="advb-resolve" data-id="${h(a.id)}">${icon('check', 18)}<span>${h(tr('advb.resolve'))}</span></button>
+    <button type="button" class="btn btn-quiet" data-action="advb-follow" data-id="${h(a.id)}" aria-expanded="${st.open || st.sending}" aria-controls="advb-fu-${h(a.id)}">${icon('comment', 18)}<span>${h(tr('advb.follow'))}</span></button>
+    <button type="button" class="btn btn-quiet" data-action="${snoozed ? 'advb-unsnooze' : 'advb-snooze'}" data-id="${h(a.id)}">${icon('clock', 18)}<span>${h(snoozed ? tr('advb.unsnooze') : tr('advb.snooze'))}</span></button>
+  </div>`;
+}
+
+function advFollowLive(st, who) {
+  return `<p class="chat-step"><span class="ph-dot col-working is-pulse" aria-hidden="true"></span><span>${h(st.text ? tr('advb.fuWriting', { who }) : stepLabel(st.step))}</span></p>
+    ${st.text ? `<div class="doc">${renderMarkdown(st.text)}</div>` : ''}`;
+}
+
+function advFollow(a) {
+  const st = followState(a.id);
+  const who = handleOf(a.advisorId);
+  const turns = a.followUps.filter(f => f && typeof f.q === 'string');
+  const thread = turns.length || st.sending
+    ? `<ol class="adv-fu-thread" aria-label="${h(tr('advb.threadAria'))}">${turns.map(f => `<li>
+        <p class="adv-fu-q"><span class="vh">${h(tr('advb.fuYou'))}</span>${h(f.q)}</p>
+        <div class="adv-fu-a"><p class="adv-fu-by">${h(who)}</p><div class="doc">${renderMarkdown(String(f.a || ''))}</div></div>
+      </li>`).join('')}
+      ${st.sending ? `<li><p class="adv-fu-q"><span class="vh">${h(tr('advb.fuYou'))}</span>${h(st.q)}</p>
+        <div class="adv-fu-a adv-fu-live" id="advb-fu-live" data-id="${h(a.id)}" aria-live="polite">${advFollowLive(st, who)}</div></li>` : ''}
+    </ol>`
+    : '';
+  const err = st.error
+    ? `<p class="chat-err" role="alert"><span>${h(st.error)}</span>${st.lastQ ? `<button type="button" class="btn" data-action="advb-follow-retry" data-id="${h(a.id)}">${h(tr('retry'))}</button>` : ''}</p>`
+    : '';
+  const d = briefData();
+  const canAsk = Boolean(d?.engines.length);
+  return `<section class="adv-fu" aria-labelledby="advb-fu-h">
+    <h3 class="vh" id="advb-fu-h">${h(tr('advb.follow'))}</h3>
+    ${thread}${err}
+    <form class="adv-fu-form" id="advb-fu-${h(a.id)}" data-form="adv-follow" data-id="${h(a.id)}" novalidate ${st.open || st.sending ? '' : 'hidden'}>
+      <label class="adv-fu-label" for="advb-fu-in-${h(a.id)}">${h(tr('advb.fuLabel', { who }))}</label>
+      <div class="field-row">
+        <textarea id="advb-fu-in-${h(a.id)}" rows="1" data-enter="adv-follow" data-follow-draft="${h(a.id)}" placeholder="${h(tr('advb.fuPlaceholder'))}">${h(st.draft)}</textarea>
+        ${st.sending
+          ? `<button type="button" class="btn" data-action="advb-follow-stop" data-id="${h(a.id)}">${h(tr('stop'))}</button>`
+          : `<button type="submit" class="btn" ${canAsk ? '' : 'aria-disabled="true"'}>${icon('send', 18)}<span>${h(tr('send'))}</span></button>`}
+      </div>
+      <p class="meta">${h(canAsk ? tr('advb.fuHint') : tr('advb.noCli'))}</p>
+    </form>
+  </section>`;
+}
+
+function advReader(a) {
+  const adv = advisorById(a.advisorId);
+  const model = a.model || MODEL_SHORT[adv?.model] || adv?.model || '';
+  const when = briefDayLabel(a.createdAt);
+  const target = [a.ticketKey, a.project].filter(Boolean).join(' · ');
+  const state = [
+    adviceInTodo(a) ? `<span class="adv-tag adv-tag-live">${h(tr('advb.addedTag'))}</span>` : '',
+    a.status === 'snoozed' ? `<span class="adv-tag">${h(tr('advb.snooze'))}</span>` : '',
+    a.fresh && !adviceInTodo(a) && a.status !== 'snoozed' ? `<span class="adv-tag adv-tag-new">${h(tr('advb.new'))}</span>` : '',
+  ].join('');
+  const sec = (key, title, body, extra = '') =>
+    `<section class="adv-sec" aria-labelledby="advb-sec-${key}"><h3 class="adv-bh" id="advb-sec-${key}">${h(title)}${extra}</h3>${body}</section>`;
+  const steps = a.recommendations.length
+    ? `<ol class="adv-steps">${a.recommendations.map(r => `<li>${briefText(r)}</li>`).join('')}</ol>` : '';
+  const ba = a.beforeAfter && (a.beforeAfter.before || a.beforeAfter.after)
+    ? `<div class="adv-ba">
+        <div class="adv-ba-before"><p class="adv-ba-k">${h(tr('advb.before'))}</p><p>${briefText(a.beforeAfter.before || '')}</p></div>
+        <div class="adv-ba-after"><p class="adv-ba-k">${h(tr('advb.after'))}</p><p>${briefText(a.beforeAfter.after || '')}</p></div></div>` : '';
+  return `<button type="button" class="btn btn-quiet adv-back" data-action="advb-back">${icon('down', 18)}<span>${h(tr('advb.back'))}</span></button>
+    <p class="adv-kicker"><span class="adv-who"><b>${h(adv?.handle || handleOf(a.advisorId))}</b><span>${h(adv ? advName(adv) : a.advisorId)}</span></span><span class="tnum">${model ? `· ${h(model)} ` : ''}${when ? `· ${h(when)}` : ''}</span></p>
+    <h2 class="adv-title" id="advb-title">${briefText(a.headline)}</h2>
+    <p class="adv-tags"><span class="adv-tag adv-pri-${briefPri(a)}">${h(tr(`advb.pri.${briefPri(a)}`))}</span>${a.category ? `<span class="adv-tag">${h(a.category)}</span>` : ''}${target ? `<span class="adv-tgt">${h(target)}</span>` : ''}${state}</p>
+    <div class="adv-brief">
+      ${advActions(a)}
+      ${a.tldr ? sec('t', tr('advb.sec.tldr'), `<p class="adv-tldr">${briefText(a.tldr)}</p>`) : ''}
+      ${a.whyNow ? sec('w', tr('advb.sec.why'), `<div class="doc">${renderMarkdown(a.whyNow)}</div>`) : ''}
+      ${a.evidence.length ? sec('e', tr('advb.sec.evidence'), advEvidenceCards(a), ` <span class="count">${a.evidence.length}</span>`) : ''}
+      ${steps || ba ? sec('r', tr('advb.sec.steps'), `${steps}${ba}`) : ''}
+      ${advFollow(a)}
+      ${a.read.length ? `<p class="meta adv-read">${h(tr('advb.readFiles', { files: a.read.map(f => String(f).split('/').pop()).join(', ') }))}</p>` : ''}
+    </div>`;
+}
+
+// The last scan heard from no advisor at all: every one failed, so "nothing worth raising" would be untrue.
+function briefScanBroken(scan) {
+  return Boolean(scan?.at) && scan.failed.length > 0 && !scan.advised.length && !scan.silent.length;
+}
+
+function advScanFailed() {
+  const d = briefData();
+  const failed = d.lastScan.failed;
+  const shown = failed.slice(0, 3).map(f => `<li><b>${h(f.advisorId && f.advisorId !== '*' ? handleOf(f.advisorId) : tr('advb.allAdvisors'))}</b> <span>${h(chatErrorText(f))}</span></li>`).join('');
+  return `<section class="adv-first adv-first-failed" aria-labelledby="advb-first-h">
+    <h2 id="advb-first-h">${h(tr('advb.scanFailedTitle'))}</h2>
+    <div class="callout adv-fail" role="alert">
+      <p class="callout-text">${h(tr('advb.scanFailedBody', { n: failed.length, at: briefDayLabel(d.lastScan.at, { bare: true }) }))}</p>
+      <ul class="adv-fail-list">${shown}</ul>
+      ${failed.length > 3 ? `<p class="meta">${h(tr('advb.scanFailedMore', { n: failed.length - 3 }))}</p>` : ''}
+    </div>
+    ${advNoCliHint()}
+    <div class="adv-first-acts">${advScanButton('first', tr('advb.scanRetry'))}${advAutoSwitch('first')}</div>
+    ${S.briefs.scanning ? `<p class="meta adv-progress" id="advb-progress" role="status">${h(briefProgressLine())}</p>` : ''}
+  </section>
+  ${advQuietFold()}`;
+}
+
+// Above the desk: older advice is still listed, but the last check heard from no advisor, so it is not a clean check.
+function advScanBrokenBanner() {
+  const d = briefData();
+  if (!d || S.briefs.scanning || !briefScanBroken(d.lastScan)) return '';
+  return `<div class="callout adv-fail adv-fail-banner" role="alert">
+    <p class="callout-text">${h(tr('advb.scanFailedBanner', { n: d.lastScan.failed.length, at: briefDayLabel(d.lastScan.at, { bare: true }) }))}</p>
+    ${advScanButton('banner', tr('advb.scanRetryShort'))}
+  </div>`;
+}
+
+function advFirstRun() {
+  const d = briefData();
+  if (briefScanBroken(d.lastScan)) return advScanFailed();
+  const open = S.items.filter(i => !i.done).length;
+  return `<section class="adv-first" aria-labelledby="advb-first-h">
+    <h2 id="advb-first-h">${h(tr('advb.emptyTitle'))}</h2>
+    <p class="lede">${h(tr('advb.emptyBody', { p: d.projects.length, t: open }))}</p>
+    ${d.lastScan.at ? `<p class="meta">${h(tr('advb.emptyQuiet'))}</p>` : ''}
+    ${advNoCliHint()}
+    <div class="adv-first-acts">${advScanButton('first', tr('advb.scanRun'))}${advAutoSwitch('first')}</div>
+    ${S.briefs.scanning ? `<p class="meta adv-progress" id="advb-progress" role="status">${h(briefProgressLine())}</p>` : ''}
+  </section>
+  ${d.lastScan.at ? advQuietFold() : ''}`;
+}
+
+function advDesk() {
+  const groups = adviceGroups();
+  const sel = adviceById(S.briefs.selected);
+  const list = groups.map(([key, items]) => `<section aria-labelledby="advb-g-${key}"><h2 class="adv-group" id="advb-g-${key}">${h(tr(`advb.group.${key}`))} <span class="count">${items.length}</span></h2>
+      <ul>${items.map(advRow).join('')}</ul></section>`).join('')
+    || `<p class="empty-line">${h(tr('advb.listEmpty'))}</p>`;
+  return `<div class="adv-desk" data-pane="${S.briefs.pane}">
+    <aside class="adv-side" aria-label="${h(tr('advb.listAria'))}">
+      <div class="adv-side-top">${advAutoSwitch('side')}${advScanButton('side')}</div>
+      ${S.briefs.scanning ? `<p class="meta adv-progress" id="advb-progress" role="status">${h(briefProgressLine())}</p>` : ''}
+      ${advNoCliHint()}
+      ${advRoster()}
+      <div class="adv-list">${list}</div>
+      <p class="meta adv-hint">${h(tr('advb.hint'))}</p>
+      ${advQuietFold()}
+    </aside>
+    <article class="adv-reader" id="advb-reader" tabindex="-1" ${sel ? 'aria-labelledby="advb-title"' : `aria-label="${h(tr('advb.readerAria'))}"`}>
+      ${sel ? advReader(sel) : `<p class="empty-line">${h(tr('advb.readerEmpty'))}</p>`}
+    </article>
+  </div>`;
+}
+
 function renderAdvisors() {
   const panel = $('#panel-advisors');
   if (!panel) return;
-  if (!$('#chat', panel)) {
-    panel.innerHTML = `<div id="adv-head"></div>
-      <div class="chat-layout">
-        <nav class="side-list" id="rooms" aria-label="${h(tr('adv.roomsAria'))}"></nav>
+  if (!S.briefs.loaded && !S.briefs.loading) void loadBriefs();
+  // Never rebuild the panel under an active Korean IME composition; compositionend repaints.
+  if (S.briefs.composing && panel.contains(document.activeElement)) { S.briefs.deferred = true; return; }
+  const d = briefData();
+  const order = adviceOrder();
+  if (!order.includes(S.briefs.selected)) S.briefs.selected = order[0] || '';
+  if (!S.briefs.selected) S.briefs.pane = 'list';
+  let body;
+  if (!d) {
+    body = S.briefs.error
+      ? `<div class="callout" role="alert"><p class="callout-text">${h(tr('advb.loadErr', { err: S.briefs.error }))}</p><button type="button" class="btn" data-action="advb-reload">${h(tr('retry'))}</button></div>`
+      : `<p class="empty-line">${h(tr('advb.loading'))}</p>`;
+  } else {
+    const paused = !d.config.enabled && briefAdvices().length
+      ? `<div class="adv-paused" role="note"><p>${icon('pause', 18)}<span>${h(tr('advb.paused'))}</span></p><button type="button" class="btn" data-action="advb-auto" data-id="cta">${icon('play', 18)}<span>${h(tr('advb.turnOn'))}</span></button></div>`
+      : '';
+    const first = !briefAdvices().length && !S.briefs.scanning;
+    body = `${paused}${first ? advFirstRun() : `${advScanBrokenBanner()}${advDesk()}`}`;
+  }
+  preserve(panel, () => {
+    panel.innerHTML = `<header class="view-head adv-head">
+        <div class="view-title"><h1 id="h-advisors">${h(tr('adv.title'))}</h1><p class="view-sub adv-status tnum" id="advb-status">${h(briefStatusLine())}</p></div>
+        <div class="view-actions">${advHeaderButtons()}</div>
+      </header>
+      ${body}`;
+  });
+  if (![...S.briefs.follow.values()].some(st => st.sending)) addCopyButtons(panel, COPY_OPTS);
+}
+
+function paintBriefProgress() {
+  const line = $('#advb-progress');
+  if (line) line.textContent = briefProgressLine();
+  const status = $('#advb-status');
+  if (status) status.textContent = briefStatusLine();
+}
+
+function isNarrowDesk() {
+  const desk = $('#panel-advisors .adv-desk');
+  if (!desk) return false;
+  return desk.getBoundingClientRect().width <= 60 * (parseFloat(getComputedStyle(root).fontSize) || 16);
+}
+
+function selectAdvice(id, { openPane = true } = {}) {
+  const a = adviceById(id);
+  if (!a) return;
+  S.briefs.selected = id;
+  if (openPane) S.briefs.pane = 'reader';
+  if (a.status === 'unread') void updateAdvice(id, 'read', {}, { quiet: true });
+  else renderAdvisors();
+}
+
+function applyAdviceLocal(a, action, extra = {}) {
+  if (action === 'read') { if (a.status === 'unread') a.status = 'read'; }
+  else if (action === 'resolve') a.status = 'resolved';
+  else if (action === 'reopen' || action === 'unsnooze') a.status = 'read';
+  else if (action === 'snooze') a.status = 'snoozed';
+  else if (action === 'markTodo') { a.status = 'addedToTodo'; a.todoItemId = extra.todoItemId || ''; }
+  a.fresh = false;
+}
+
+// Optimistic: the page changes first, the server confirms, and a failure puts the advice back.
+async function updateAdvice(id, action, extra = {}, { quiet = false } = {}) {
+  const a = adviceById(id);
+  if (!a) return false;
+  const before = { status: a.status, fresh: a.fresh, todoItemId: a.todoItemId };
+  applyAdviceLocal(a, action, extra);
+  renderBriefViews();
+  try {
+    const out = await api('/api/advisor-briefs', { method: 'POST', body: { op: 'update', id, action, ...extra } });
+    // The server answers with the changed advice only.
+    if (out?.advice) upsertAdvice(out.advice);
+    renderBriefViews();
+    return true;
+  } catch (err) {
+    Object.assign(a, before);
+    renderBriefViews();
+    if (!quiet || action !== 'read') toast(tr('advb.toastFail', { err: err.message }));
+    return false;
+  }
+}
+
+// Saves run one after another on S.briefs.configChain, so a manual scan can wait for the last one.
+function configBriefs(patch) {
+  const d = briefData();
+  if (!d) return Promise.resolve(false);
+  const prev = structuredClone(d.config);
+  d.config = { ...d.config, ...patch, sources: { ...d.config.sources, ...(patch.sources || {}) } };
+  renderBriefViews();
+  // A new batch starts when no save is pending: only then is an older batch's failure forgotten.
+  if (S.briefs.configPending === 0) S.briefs.configBatchError = '';
+  S.briefs.configPending++;
+  const save = S.briefs.configChain.then(async () => {
+    try {
+      const out = normalizeBriefs(await api('/api/advisor-briefs', { method: 'POST', body: { op: 'config', ...patch } }));
+      const cur = briefData();
+      if (S.briefs.scanning && cur) Object.assign(cur, { config: out.config, nextRunAt: out.nextRunAt });
+      else S.briefs.data = out;
+      renderBriefViews();
+      return true;
+    } catch (err) {
+      const cur = briefData();
+      if (cur) cur.config = prev;
+      const detail = err?.message || String(err);
+      if (!S.briefs.configBatchError) S.briefs.configBatchError = detail;
+      renderBriefViews();
+      toast(tr('advb.toastFail', { err: detail }));
+      return false;
+    } finally {
+      S.briefs.configPending--;
+    }
+  });
+  S.briefs.configChain = save;
+  return save;
+}
+
+// One server call adds the task and links it; a second click, another tab or a retry finds the same task.
+async function addAdviceToTodo(id) {
+  const a = adviceById(id);
+  if (!a || adviceInTodo(a) || S.briefs.pending.has(id)) return;
+  const text = `${a.ticketKey ? `[${a.ticketKey}] ` : ''}${a.headline}`.trim();
+  S.briefs.pending.add(id);
+  renderAdvisors();
+  let res;
+  try {
+    res = await api('/api/advisor-briefs', { method: 'POST', body: { op: 'toTodo', id, text } });
+  } catch (err) {
+    S.briefs.pending.delete(id);
+    renderAdvisors();
+    toast(tr('toast.taskAddFail', { err: err.message }));
+    return;
+  }
+  S.briefs.pending.delete(id);
+  if (res?.advice) upsertAdvice(res.advice);
+  const itemId = typeof res?.itemId === 'string' ? res.itemId : '';
+  // The broadcast usually brings the new task first; fetch the list when it has not arrived yet.
+  if (itemId && !itemById(itemId)) { try { applyPayload(await api('/api/items')); } catch { /* the next broadcast brings it */ } }
+  renderBriefViews();
+  toast(tr('advb.toastTodo', { title: text }), itemId ? { label: tr('advb.openTask'), run: () => openDetailLayer('task', linkedTodoItem(adviceById(id))?.id || itemId) } : undefined);
+}
+
+async function moveAdviceAside(id, action) {
+  const order = adviceOrder();
+  const i = order.indexOf(id);
+  if (S.briefs.selected === id && action === 'resolve') S.briefs.selected = order[i + 1] || order[i - 1] || '';
+  const ok = await updateAdvice(id, action);
+  if (!ok) return;
+  $('#advb-reader')?.focus({ preventScroll: true });
+  const undo = action === 'resolve' ? 'reopen' : 'unsnooze';
+  toast(tr(action === 'resolve' ? 'advb.toastResolved' : 'advb.toastSnoozed'), {
+    label: tr('undo'),
+    run: () => { S.briefs.selected = id; void updateAdvice(id, undo); },
+  });
+}
+
+function upsertAdvice(advice) {
+  if (!S.briefs.data || !advice?.id) return;
+  const [clean] = normalizeBriefs({ advices: [advice] }).advices;
+  const list = S.briefs.data.advices;
+  const i = list.findIndex(a => a.id === clean.id);
+  if (i >= 0) list[i] = clean; else list.unshift(clean);
+}
+
+async function runBriefScan() {
+  const d = briefData();
+  if (!d || S.briefs.scanning || d.busy || !d.engines.length) return;
+  const abort = new AbortController();
+  S.briefs.scanning = true;
+  S.briefs.scanAbort = abort;
+  S.briefs.progress = { total: briefActiveIds().length, done: 0, current: '', step: null, advised: 0, silent: 0 };
+  renderBriefViews();
+  tellUnsent();
+  let finished = false;
+  try {
+    // A scan reads the saved settings: it waits for pending saves, and never runs after any save of that batch failed,
+    // even when a later save succeeded. The failure was rolled back on the page; the next press scans what it shows.
+    const pending = S.briefs.configChain;
+    await pending;
+    if (S.briefs.configBatchError) {
+      const detail = S.briefs.configBatchError;
+      S.briefs.configBatchError = '';
+      throw { code: 'config', detail };
+    }
+    if (abort.signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+    const res = await fetch('/api/advisor-briefs', {
+      method: 'POST', headers: briefHeaders(), signal: abort.signal,
+      body: JSON.stringify({ op: 'scan', lang: L(), trigger: 'manual' }),
+    });
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      throw { code: errJson.code || '', detail: errJson.error || `HTTP ${res.status}` };
+    }
+    const p = S.briefs.progress;
+    const last = await readNdjsonStream(res, ev => {
+      if (ev?.started) { p.total = Number(ev.started.total) || p.total; paintBriefProgress(); }
+      else if (ev?.advisorStart) { p.current = ev.advisorStart.advisorId; p.step = null; paintBriefProgress(); }
+      else if (ev?.step) { p.current = ev.step.advisorId || p.current; p.step = ev.step; paintBriefProgress(); }
+      else if (ev?.advice) { p.done++; p.advised++; upsertAdvice(ev.advice); renderBriefViews(); }
+      else if (ev?.silent) { p.done++; p.silent++; paintBriefProgress(); }
+      else if (ev?.advisorError) { p.done++; paintBriefProgress(); }
+    });
+    if (last?.done) {
+      finished = true;
+      const { done, ...rest } = last;
+      S.briefs.data = normalizeBriefs(rest);
+      const fresh = sortAdvices(liveAdvices()).find(a => a.fresh);
+      if (fresh && !adviceById(S.briefs.selected)?.fresh) S.briefs.selected = fresh.id;
+      // Every advisor failed: older advice may still be listed, but this check found nothing out.
+      const scan = S.briefs.data.lastScan;
+      if (briefScanBroken(scan)) toast(tr('advb.scanAllFailed', { n: scan.failed.length }));
+      else toast(tr('advb.toastScanDone', { n: scan.advised?.length ?? p.advised, s: scan.silent.length }));
+    } else if (last?.error) {
+      toast(tr('advb.toastScanFail', { err: chatErrorText(last.error) }));
+    }
+  } catch (err) {
+    toast(err?.name === 'AbortError' ? tr('advb.stopped') : tr('advb.toastScanFail', { err: chatErrorText(err) }));
+  } finally {
+    S.briefs.scanning = false;
+    S.briefs.scanAbort = null;
+    renderBriefViews();
+    tellUnsent();
+    if (!finished) void loadBriefs();
+  }
+}
+
+function paintFollowLive(id) {
+  const live = $('#advb-fu-live');
+  const st = followState(id);
+  if (live && live.dataset.id === id) live.innerHTML = advFollowLive(st, handleOf(adviceById(id)?.advisorId));
+  else if (S.tab === 'advisors') renderAdvisors();
+}
+
+async function sendAdviceFollow(id, raw) {
+  const text = String(raw || '').trim();
+  const a = adviceById(id);
+  const st = followState(id);
+  if (!text || !a || st.sending || !briefData()?.engines.length) return;
+  const abort = new AbortController();
+  Object.assign(st, { open: true, sending: true, abort, q: text, step: { kind: 'think' }, text: '', error: '', lastQ: text, draft: '' });
+  const input = document.getElementById(`advb-fu-in-${id}`);
+  if (input) input.value = '';
+  renderAdvisors();
+  tellUnsent();
+  const adv = advisorById(a.advisorId);
+  try {
+    const res = await fetch('/api/advisor-briefs', {
+      method: 'POST', headers: briefHeaders(), signal: abort.signal,
+      body: JSON.stringify({ op: 'follow', id, text, lang: L(), ...(adv ? { advisor: advisorPayloadFor(adv) } : {}) }),
+    });
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      throw { code: errJson.code || '', detail: errJson.error || `HTTP ${res.status}` };
+    }
+    const last = await readNdjsonStream(res, ev => {
+      if (ev?.step) st.step = ev.step;
+      else if (typeof ev?.text === 'string') st.text = ev.text;
+      else return;
+      paintFollowLive(id);
+    });
+    if (last?.done && last.advice) { upsertAdvice(last.advice); st.lastQ = ''; }
+    else if (last?.error) st.error = chatErrorText(last.error);
+  } catch (err) {
+    st.error = err?.name === 'AbortError' ? tr('advb.stopped') : chatErrorText(err);
+  } finally {
+    Object.assign(st, { sending: false, abort: null, q: '', text: '', step: null });
+    renderBriefViews();
+    tellUnsent();
+  }
+}
+
+async function openAdviceEvidence(id, index) {
+  const a = adviceById(id);
+  if (!a || !a.evidence[index]) return;
+  S.briefs.evidence = { id, index, loading: true, data: null, error: '' };
+  openLayerDialog('sheet', 'adv-evidence', id);
+  let next;
+  try {
+    const out = await api('/api/advisor-briefs', { method: 'POST', body: { op: 'evidence', id, index } });
+    next = { id, index, loading: false, data: out.evidence || null, error: '' };
+  } catch (err) {
+    next = { id, index, loading: false, data: null, error: err.message };
+  }
+  if (S.briefs.evidence?.id !== id || S.briefs.evidence.index !== index) return;
+  S.briefs.evidence = next;
+  const dlg = $('#layer-sheet');
+  if (dlg?.open && S.layer.kind === 'adv-evidence') renderActiveLayer(dlg);
+}
+
+/* Drawers and sheets: they reuse #layer-drawer / #layer-sheet through openLayerDialog. */
+function renderAdvSettings(host) {
+  const d = briefData();
+  if (!d) {
+    host.innerHTML = `<header class="drawer-head"><div><p class="meta">${h(tr('adv.title'))}</p><h2 id="layer-title">${h(tr('advb.set.title'))}</h2></div>${layerCloseBtn(host)}</header>
+      <div class="drawer-body"><p class="meta">${h(S.briefs.error ? tr('advb.loadErr', { err: S.briefs.error }) : tr('advb.loading'))}</p></div>`;
+    return;
+  }
+  const cfg = d.config;
+  const all = S.ws.advisors;
+  const ids = briefActiveIds();
+  const nextText = !cfg.enabled ? tr('advb.set.nextOff')
+    : cfg.schedule === 'manual' ? tr('advb.set.nextManual')
+      : d.nextRunAt ? tr('advb.set.next', { when: briefDayLabel(d.nextRunAt) }) : '';
+  const projectOn = p => !cfg.enabledProjects.length || cfg.enabledProjects.includes(p.path) || cfg.enabledProjects.includes(p.name);
+  const srcRow = (key, title, desc) => `<button type="button" class="switch-row" role="switch" aria-checked="${cfg.sources[key]}" data-action="advb-source" data-id="${key}">
+      <span class="switch-text"><span>${h(title)}</span><span class="meta">${h(desc)}</span></span><span class="switch" aria-hidden="true"></span></button>`;
+  const projects = d.projects.length
+    ? `<div class="adv-projects" role="group" aria-label="${h(tr('advb.src.projectsAria'))}">${d.projects.map(p =>
+      `<button type="button" class="chip" aria-pressed="${projectOn(p)}" data-action="advb-project" data-id="${h(p.path)}" title="${h(p.path)}" ${cfg.sources.projects ? '' : 'aria-disabled="true"'}>${h(p.name)}</button>`).join('')}</div>`
+    : `<p class="meta adv-projects">${h(tr('advb.src.noProjects'))}</p>`;
+  preserve(host, () => {
+    host.innerHTML = `
+      <header class="drawer-head"><div><p class="meta">${h(tr('adv.title'))}</p><h2 id="layer-title">${h(tr('advb.set.title'))}</h2></div>${layerCloseBtn(host)}</header>
+      <div class="drawer-body">
+        <section aria-labelledby="advb-st-auto"><h3 class="sub-title" id="advb-st-auto">${h(tr('advb.set.auto'))}</h3>
+          <div class="rows"><button type="button" class="switch-row" role="switch" aria-checked="${cfg.enabled}" data-action="advb-auto" data-id="settings">
+            <span class="switch-text"><span>${h(tr('advb.set.autoTitle'))}</span><span class="meta">${h(tr('advb.set.autoDesc'))}</span></span>
+            <span class="switch" aria-hidden="true"></span></button></div></section>
+        <section aria-labelledby="advb-st-sched"><h3 class="sub-title" id="advb-st-sched">${h(tr('advb.set.schedule'))}</h3>
+          <div class="seg seg-4" role="group" aria-labelledby="advb-st-sched">${BRIEF_SCHEDULES.map(s =>
+            `<button type="button" class="seg-btn tnum" aria-pressed="${cfg.schedule === s}" data-action="advb-schedule" data-id="${s}">${h(tr(`advb.sched.${s}`))}</button>`).join('')}</div>
+          ${nextText ? `<p class="meta tnum adv-st-note">${h(nextText)}</p>` : ''}</section>
+        <section aria-labelledby="advb-st-who"><h3 class="sub-title" id="advb-st-who">${h(tr('advb.set.who'))} <span class="count">${h(tr('advb.set.whoCount', { n: ids.length, total: all.length }))}</span></h3>
+          <div class="seg" role="group" aria-labelledby="advb-st-who">
+            <button type="button" class="seg-btn" aria-pressed="${cfg.advisorMode === 'all'}" data-action="advb-mode" data-id="all">${h(tr('advb.set.allMode', { n: all.length }))}</button>
+            <button type="button" class="seg-btn" aria-pressed="${cfg.advisorMode === 'custom'}" data-action="advb-mode" data-id="custom">${h(tr('advb.set.customMode'))}</button></div>
+          ${cfg.advisorMode === 'custom'
+            ? `<ul class="rows adv-st-advisors">${all.map(a => `<li><button type="button" class="switch-row" role="switch" aria-checked="${ids.includes(a.id)}" data-action="advb-pick" data-id="${h(a.id)}">
+                <span class="switch-text"><span><b>${h(a.handle)}</b> ${h(advName(a))}</span><span class="meta">${h(advSpec(a))} · ${h(MODEL_SHORT[a.model] || a.model || '')}</span></span>
+                <span class="switch" aria-hidden="true"></span></button></li>`).join('')}</ul>`
+            : `<p class="meta adv-st-note">${h(tr('advb.set.allNote', { n: all.length }))}</p>`}</section>
+        <section aria-labelledby="advb-st-src"><h3 class="sub-title" id="advb-st-src">${h(tr('advb.set.sources'))}</h3>
+          <ul class="rows">
+            <li>${srcRow('knowledge', tr('advb.src.knowledge'), tr('advb.src.knowledgeDesc'))}</li>
+            <li>${srcRow('tickets', tr('advb.src.tickets'), tr('advb.src.ticketsDesc', { n: S.items.filter(i => !i.done).length }))}</li>
+            <li>${srcRow('projects', tr('advb.src.projects'), tr('advb.src.projectsDesc', { n: d.projects.length }))}${projects}</li>
+          </ul></section>
+        <section class="adv-st-run" aria-labelledby="advb-st-run"><h3 class="vh" id="advb-st-run">${h(tr('advb.scanRun'))}</h3>
+          ${advScanButton('settings', tr('advb.scanRun'))}
+          <p class="meta tnum" role="status">${h(S.briefs.scanning ? briefProgressLine() : briefStatusLine())}</p>
+          ${advNoCliHint()}</section>
+        <section aria-labelledby="advb-st-more"><h3 class="sub-title" id="advb-st-more">${h(tr('advb.set.more'))}</h3>
+          <div class="adv-st-links">
+            <button type="button" class="btn btn-quiet" data-action="open-org" aria-haspopup="dialog">${icon('advisors', 18)}<span>${h(tr('advb.set.org'))}</span></button>
+            <button type="button" class="btn btn-quiet" data-action="open-bot" aria-haspopup="dialog">${icon('sliders', 18)}<span>${h(tr('adv.botBtn'))}</span></button>
+          </div>
+          ${S.hermesProfiles.length ? `<p class="meta">${h(tr('adv.hermesTitle'))}</p><div class="profiles">${S.hermesProfiles.map(p => `<span class="badge">${h(p.name)}</span>`).join('')}</div>` : ''}
+        </section>
+      </div>`;
+  });
+}
+
+function renderAdvGoals(host) {
+  const room = roomById(GOAL_ROOM_ID);
+  // #목표 conversations saved by /api/advisor-chat stay readable here, merged with the workspace room log.
+  const key = `room:${GOAL_ROOM_ID}`;
+  const st = advisorChatState(key);
+  if (!st.loaded && !st.loading) {
+    void ensureAdvisorChat(key).then(() => {
+      const dlg = activeDetailDialog();
+      if (dlg && S.layer.kind === 'adv-goals') renderActiveLayer(dlg);
+    });
+  }
+  // The whole retained thread, oldest first: every kept message stays reachable inside the fold.
+  const recent = mergedThreadMessages({ ...(room || {}), id: GOAL_ROOM_ID, dm: false, messages: room?.messages || [] }, st);
+  const n = S.ws.autoGoals.filter(g => g.stage !== 'completed').length;
+  preserve(host, () => {
+    host.innerHTML = `
+      <header class="drawer-head"><div><p class="meta">${h(tr('advb.goals.kicker'))}</p><h2 id="layer-title">${h(tr('advb.goalsBtn'))}${n ? ` <span class="count">${n}</span>` : ''}</h2></div>${layerCloseBtn(host)}</header>
+      <div class="drawer-body adv-goals">
+        <p class="lede-sm">${h(roomDisplay(room || ROOMS[0]).purpose)}</p>
+        ${renderGoalsControlPanel()}
+        ${recent.length ? `<details class="fold" data-keep="adv-goal-log" ${S.open.has('adv-goal-log') ? 'open' : ''}>
+          <summary><span>${h(tr('advb.goals.activity'))}</span><span class="count">${recent.length}</span><span class="chev" aria-hidden="true">${icon('down', 18)}</span></summary>
+          <ol class="stream adv-goal-log">${recent.map(msgHtml).join('')}</ol></details>` : ''}
+      </div>`;
+  });
+}
+
+function renderAdvAsk(host) {
+  if (!S.chat.dm && (S.chat.room === GOAL_ROOM_ID || !roomById(S.chat.room))) {
+    S.chat.room = roomById('roundtable') ? 'roundtable' : (S.ws.rooms.find(r => r.id !== GOAL_ROOM_ID)?.id || GOAL_ROOM_ID);
+  }
+  const key = currentThreadKey();
+  const lang = L();
+  if (!host.querySelector('#advb-ask-target') || host.dataset.lang !== lang) {
+    host.dataset.lang = lang;
+    host.innerHTML = `
+      <header class="drawer-head"><div><p class="meta">${h(tr('advb.ask.kicker'))}</p><h2 id="layer-title">${h(tr('advb.askBtn'))}</h2></div>${layerCloseBtn(host)}</header>
+      <div class="adv-ask-body">
+        <p class="meta">${h(tr('advb.ask.lede'))}</p>
+        <div class="field adv-ask-to"><label for="advb-ask-target">${h(tr('advb.ask.to'))}</label>
+          <select id="advb-ask-target" data-change="adv-ask-target"></select></div>
         <section class="chat" id="chat" aria-label="${h(tr('adv.chatAria'))}"></section>
       </div>`;
   }
-  const activeGoals = S.ws.autoGoals.filter(g => g.status === 'running' || g.stage === 'prototype_gate').length;
-  const sub = tr('adv.sub', {
-    n: S.ws.advisors.length,
-    goals: activeGoals ? tr('adv.goalsPart', { n: activeGoals }) : '',
-    hermes: S.hermesProfiles.length ? tr('adv.hermesPart', { n: S.hermesProfiles.length }) : '',
-  });
-  $('#adv-head').innerHTML = viewHead('advisors', tr('adv.title'), sub, `
-    <button type="button" class="btn btn-quiet" data-action="open-org" aria-haspopup="dialog">${icon('advisors', 18)}<span>${h(tr('adv.orgBtn'))}</span></button>
-    <button type="button" class="btn btn-quiet" data-action="open-bot" aria-haspopup="dialog">${icon('sliders', 18)}<span>${h(tr('adv.botBtn'))}</span></button>`);
-  renderRooms();
+  const select = host.querySelector('#advb-ask-target');
+  select.innerHTML = `<optgroup label="${h(tr('advb.ask.rooms'))}">${S.ws.rooms.filter(r => r.id !== GOAL_ROOM_ID).map(r =>
+    `<option value="room:${h(r.id)}" ${key === `room:${r.id}` ? 'selected' : ''}>${h(roomDisplay(r).name)}</option>`).join('')}</optgroup>
+    <optgroup label="${h(tr('advb.ask.people'))}">${S.ws.advisors.map(a =>
+      `<option value="dm:${h(a.id)}" ${key === `dm:${a.id}` ? 'selected' : ''}>${h(a.handle)} ${h(advName(a))}</option>`).join('')}</optgroup>`;
+  select.disabled = [...S.advisorChats.values()].some(c => c.sending);
   renderChat();
 }
 
-function renderRooms() {
-  const host = $('#rooms');
-  if (!host) return;
-  preserve(host, () => {
-    host.innerHTML = `
-      <h2 class="side-title">${h(tr('adv.channels'))}</h2>
-      <ul class="side-items">${S.ws.rooms.map(r => {
-        const cur = !S.chat.dm && S.chat.room === r.id;
-        const badge = r.id === GOAL_ROOM_ID ? S.ws.autoGoals.filter(g => g.stage !== 'completed').length : (r.unread || 0);
-        const rd = roomDisplay(r);
-        return `<li><button type="button" class="side-item${cur ? ' is-selected' : ''}" data-action="room" data-id="${h(r.id)}" ${cur ? 'aria-current="true"' : ''}>
-          <span class="side-name">${h(rd.name)}</span>${badge ? `<span class="count">${h(badge)}</span>` : ''}</button></li>`;
-      }).join('')}</ul>
-      <h2 class="side-title">${h(tr('adv.listTitle', { n: S.ws.advisors.length }))}</h2>
-      <ul class="side-items">${S.ws.advisors.map(a => {
-        const cur = S.chat.dm === a.id;
-        const busy = S.ws.autoGoals.some(g => g.status === 'running' && g.subtasks.some(s => s.advisorId === a.id && s.status === 'working'))
-          || [...S.advisorChats.values()].some(c => c.sending && c.activeSpeaker?.advisorId === a.id);
-        return `<li><button type="button" class="side-item${cur ? ' is-selected' : ''}" data-action="dm" data-id="${h(a.id)}" ${cur ? 'aria-current="true"' : ''} title="${h(advSpec(a))}">
-          <span class="dot${busy ? ' dot-working' : ''}" aria-hidden="true"></span><span class="side-name">${h(advName(a))}</span></button></li>`;
-      }).join('')}</ul>
-      ${S.hermesProfiles.length ? `<h2 class="side-title">${h(tr('adv.hermesTitle'))}</h2><div class="profiles">${S.hermesProfiles.map(p => `<span class="badge">${h(p.name)}</span>`).join('')}</div>` : ''}`;
-  });
+function renderAdvEvidence(host) {
+  const ev = S.briefs.evidence;
+  const a = adviceById(ev?.id);
+  const stored = a?.evidence[ev?.index];
+  if (!stored) {
+    host.innerHTML = `<header class="drawer-head"><h2 id="layer-title">${h(tr('advb.ev.title'))}</h2>${layerCloseBtn(host)}</header>`;
+    return;
+  }
+  const e = ev.data || stored;
+  const kind = BRIEF_KINDS.includes(e.kind) ? e.kind : 'code';
+  const path = e.path || '';
+  const src = ev.data?.source;
+  let code = '', note = '';
+  const line = (n, text, hl) => `<span class="adv-src-l${hl ? ' is-hl' : ''}"><span class="adv-src-n" aria-hidden="true">${n}</span>${h(text) || ' '}${hl ? `<span class="vh">${h(tr('advb.ev.hl'))}</span>` : ''}</span>`;
+  if (ev.loading) note = tr('advb.ev.loading');
+  else if (src?.lines?.length) {
+    code = src.lines.map(l => line(l.n, l.text, l.hl)).join('');
+    note = tr('advb.ev.lines', { a: src.start, b: src.end, total: src.total });
+  } else {
+    const start = e.line || 1;
+    const hl = new Set(Array.isArray(e.hl) ? e.hl : []);
+    code = e.snippet ? String(e.snippet).split('\n').map((text, i) => line(start + i, text, hl.has(start + i))).join('') : '';
+    const why = ev.error ? 'generic' : { outside: 'outside', missing: 'missing', 'no-path': 'nopath' }[ev.data?.sourceError] || 'generic';
+    note = `${tr(`advb.ev.fallback.${why}`)}${ev.error ? ` (${ev.error})` : ''}${code ? '' : ` ${tr('advb.ev.noSnippet')}`}`;
+  }
+  const first = src?.start || e.line || 1;
+  host.innerHTML = `
+    <header class="drawer-head"><div><p class="meta">${h(tr(`advb.kind.${kind}`))} · ${h(e.label || '')}</p><h2 id="layer-title" class="adv-ev-title"><code>${h(path || tr('advb.ev.title'))}</code></h2></div>${layerCloseBtn(host)}</header>
+    <div class="adv-ev-body">
+      <p class="meta" role="status">${h(note)}</p>
+      ${code ? `<pre class="adv-src" tabindex="0" aria-label="${h(tr('advb.ev.fromLine', { path: path || tr('advb.ev.title'), n: first }))}"><code>${code}</code></pre>` : ''}
+      <p class="meta">${h(tr('advb.ev.of', { who: handleOf(a.advisorId), ticket: [a.ticketKey, a.ticketTitle].filter(Boolean).join(' ') || a.headline }))}</p>
+    </div>`;
 }
 
 function currentThread() {
@@ -1812,37 +2928,531 @@ function renderAutomation() {
   const panel = $('#panel-automation');
   if (!panel) return;
   const status = S.feed?.status;
+  const lanes = currentLanes();
   const alerts = Array.isArray(S.feed?.alerts) ? S.feed.alerts : [];
+  const liveJudge = findLiveJudgeItem(S.items);
+  const judgeOn = liveJudge ? liveJudge.enabled : S.ws.judgeMode === 'on';
+  const judgeState = (liveJudge ? liveJudge.mode : S.ws.judgeMode) === 'shadow' ? tr('auto.judgeShadow') : judgeOn ? tr('auto.judgeOn') : tr('auto.judgeOff');
+  const judgeDesc = `${judgeState} · ${liveJudge ? (liveJudge.pending ? tr('auto.judgePending') : tr('auto.judgeLive')) : tr('auto.judgeLocal')}`;
+  const feedJudge = normalizeFeedJudge(S.feed);
+  const disc = normalizeFeedDiscoveries(S.feed);
   const views = [['jobs', tr('auto.tab.jobs')], ['limits', tr('auto.tab.limits')], ['runs', tr('auto.tab.runs')]];
+  if (feedJudge) views.push(['judge', tr('auto.tab.judge'), `${feedJudge.stats.decided}/${feedJudge.stats.total}`]);
+  if (disc) views.push(['discoveries', tr('auto.tab.discoveries'), `${disc.pending}/${disc.recent.length}`]);
+  if (!views.some(([id]) => id === S.autoView)) S.autoView = 'jobs';
   preserve(panel, () => {
     panel.innerHTML = `
       ${viewHead('automation', tr('auto.title'), S.feed?.source ? tr('auto.subFeed', { source: S.feed.source }) : tr('auto.subEmpty'))}
       <div class="strip">
         <p class="strip-text"><span class="dot${status?.state === 'running' ? ' dot-working' : ''}" aria-hidden="true"></span>
-          ${h(status?.text || tr('auto.idle'))}${status?.nextRunAt ? ` · ${h(tr('auto.nextRun'))} <span class="mono">${h(String(status.nextRunAt).slice(11, 16))}</span>` : ''}${status?.lanes ? ` · ${h(tr('auto.lanes'))} <span class="mono">${h(status.lanes.busy)}/${h(status.lanes.total)}</span>` : ''}</p>
-        ${switchRow('judge-toggle', 'judge', S.ws.judgeMode === 'on', tr('auto.judge'), S.ws.judgeMode === 'on' ? tr('auto.judgeOn') : tr('auto.judgeOff'))}
+          ${h(status?.text || tr('auto.idle'))}${status?.nextRunAt ? ` · ${h(tr('auto.nextRun'))} <span class="mono">${h(String(status.nextRunAt).slice(11, 16))}</span>` : ''}</p>
+        <div class="strip-actions">
+          <button type="button" class="chip lanes-chip" data-testid="auto-lanes" data-action="open-settings-parallel" aria-label="${h(tr('auto.lanesOpen', { busy: lanes.busy, total: lanes.total }))}">${icon('cpu', 18)}<span>${h(tr('auto.lanes'))}</span><span class="mono">${h(lanes.busy)}/${h(lanes.total)}</span></button>
+          ${feedJudge ? judgePillHtml(feedJudge, liveJudge) : ''}
+          ${switchRow('judge-toggle', 'judge', judgeOn, tr('auto.judge'), judgeDesc)}
+        </div>
       </div>
+      ${feedJudge ? '' : judgePolicySummaryHtml()}
       ${alerts.length ? `<ul class="alerts">${alerts.map(a => `<li><span class="badge ${a.level === 'bad' ? 'tone-risk' : ''}">${h(a.level === 'bad' ? tr('auto.alertBad') : tr('auto.alertWarn'))}</span><span>${h(a.text)}</span></li>`).join('')}</ul>` : ''}
       ${S.feedError ? `<p class="field-error">${h(tr('auto.feedErr', { err: S.feedError }))}</p>` : ''}
       <div class="tabs" role="tablist" aria-label="${h(tr('auto.viewAria'))}">
-        ${views.map(([id, label]) => `<button type="button" role="tab" class="tab" id="atab-${id}" data-action="auto-view" data-id="${id}" aria-selected="${S.autoView === id}" aria-controls="auto-panel" tabindex="${S.autoView === id ? 0 : -1}">${h(label)}</button>`).join('')}
+        ${views.map(([id, label, n]) => `<button type="button" role="tab" class="tab" id="atab-${id}" data-action="auto-view" data-id="${id}" aria-selected="${S.autoView === id}" aria-controls="auto-panel" tabindex="${S.autoView === id ? 0 : -1}">${h(label)}${n ? ` <span class="count mono">${h(n)}</span>` : ''}</button>`).join('')}
       </div>
-      <div id="auto-panel" role="tabpanel" aria-labelledby="atab-${S.autoView}">${renderAutoSubpanel()}</div>`;
+      <div id="auto-panel" role="tabpanel" aria-labelledby="atab-${S.autoView}">${renderAutoSubpanel({ feedJudge, disc, liveJudge })}</div>`;
   });
 }
 
-function renderAutoSubpanel() {
+/* ───────────── Judge transparency & self-discovered issues (feed.judge / feed.discoveries) ───────────── */
+const fmtAt = at => String(at || '').slice(5, 16).replace('T', ' ');
+const JUDGE_VERDICT_CLASS = { decide: 'badge tone-live', escalate: 'badge badge-accent', advice: 'badge', waiting: 'badge', skipped: 'badge', error: 'badge tone-risk' };
+const JUDGE_RISK_CLASS = { low: 'phase-pill phase-general', medium: 'phase-pill phase-evidence', high: 'phase-pill phase-blocked' };
+const DISC_STATUS_CLASS = { 'pending-approval': 'badge badge-accent', filed: 'badge tone-live', dismissed: 'badge', duplicate: 'badge', blocked: 'badge tone-risk' };
+
+function judgeModeOf(feedJudge, liveJudge) {
+  return liveJudge?.mode || feedJudge?.mode || 'off';
+}
+
+function judgePillHtml(feedJudge, liveJudge) {
+  const acc = feedJudge.accuracy;
+  const stat = acc?.state === 'measured'
+    ? tr('judge.pillRate', { days: acc.windowDays, rate: acc.ratePct })
+    : tr('judge.pillDecided', { n: feedJudge.stats.decided });
+  return `<button type="button" class="chip judge-pill" data-testid="judge-pill" data-action="judge-open" aria-label="${h(tr('judge.pillAria'))}">
+    <span class="dot${judgeModeOf(feedJudge, liveJudge) === 'on' ? ' dot-working' : ''}" aria-hidden="true"></span>
+    <span>${h(tr('auto.tab.judge'))} · ${h(tr(`judge.mode.${judgeModeOf(feedJudge, liveJudge)}`))} · ${h(stat)}</span>
+  </button>`;
+}
+
+function verdictFoldHtml(v, keepKey, labels = {}) {
+  const rows = [
+    [labels.against || tr('judge.against'), v.against],
+    [labels.why || tr('judge.why'), v.why],
+    [labels.humanNeeded || tr('judge.humanNeeded'), v.humanNeeded],
+    ...(labels.extra || []),
+  ].filter(([, text]) => text);
+  if (!rows.length) return '';
+  return `<details class="fold" data-keep="${h(keepKey)}" ${S.open.has(keepKey) ? 'open' : ''}>
+    <summary><span>${h(labels.summary || tr('judge.reasoning'))}</span>${icon('down', 18, 'chev')}</summary>
+    <dl class="why">${rows.map(([dt, dd]) => `<div><dt>${h(dt)}</dt><dd class="plain-text">${h(dd)}</dd></div>`).join('')}</dl>
+  </details>`;
+}
+
+function verdictBadgesHtml(v) {
+  return [
+    `<span class="${JUDGE_VERDICT_CLASS[v.decision] || 'badge'}">${h(tr(`judge.verdict.${v.decision}`))}</span>`,
+    v.decision === 'decide' && !v.applied ? `<span class="badge">${h(tr('judge.notApplied'))}</span>` : '',
+    v.risk ? `<span class="${JUDGE_RISK_CLASS[v.risk]}">${h(tr(`judge.risk.${v.risk}`))}</span>` : '',
+    v.confidencePct !== null ? `<span class="badge mono" title="${h(tr('judge.confidence'))}"><span class="vh">${h(tr('judge.confidence'))} </span>${v.confidencePct}%</span>` : '',
+  ].filter(Boolean).join('');
+}
+
+function verdictItemHtml(v, idx) {
+  const ti = v.key ? ticketUrlByKey(v.key) : null;
+  const keepKey = `jv:${v.at || idx}:${v.key}`;
+  return `<li class="li verdict">
+    <span class="li-main">
+      <span class="meta-line"><span class="mono">${h(fmtAt(v.at))}</span>${ti ? ticketAnchorHtml(ti, 'ticket-inline') : v.key ? `<span class="sep mono">${h(v.key)}</span>` : ''}<span class="sep">${h(tr(`judge.kind.${v.kind}`))}</span></span>
+      ${v.title ? `<span class="verdict-title">${h(v.title)}</span>` : ''}
+      <span class="verdict-badges">${verdictBadgesHtml(v)}</span>
+      ${v.option ? `<span class="meta">${h(tr('judge.option', { opt: v.option }))}</span>` : ''}
+      ${verdictFoldHtml(v, keepKey)}
+    </span>
+  </li>`;
+}
+
+/* ───────────── Judge automation policy (Settings section + Automation summary) ───────────── */
+const JUDGE_CONF_KEYS = Object.keys(JUDGE_CONFIDENCE_RANGE);
+const pctOf = ratio => Math.round(ratio * 100);
+
+/** Where the saved policy stands against the factory feed: matched, waiting for a poll, or local only. */
+function judgePolicySyncState(saved = S.ws.judgePolicy) {
+  const feedPolicy = normalizeFeedJudge(S.feed)?.policy || null;
+  if (feedPolicy) return judgePoliciesMatch(saved, feedPolicy) ? 'match' : 'waiting';
+  return findLiveJudgeItem(S.items) ? 'noFeed' : 'local';
+}
+
+function judgePolicySummaryHtml() {
+  const p = normalizeJudgePolicy(S.ws.judgePolicy);
+  const sync = judgePolicySyncState(p);
+  return `<section class="policy-summary" data-testid="judge-policy-summary" aria-labelledby="policy-summary-title">
+    <h2 class="sub-title" id="policy-summary-title">${h(tr('jp.summaryTitle'))}</h2>
+    <div class="policy-pills">
+      ${JUDGE_POLICY_SWITCHES.map(k => `<button type="button" class="chip policy-pill" role="switch" aria-checked="${p[k]}" data-testid="judge-policy-quick-${k}" data-action="judge-policy-quick" data-id="${k}" title="${h(tr(`jp.${k}.desc`))}">
+        <span class="dot${p[k] ? ' dot-on' : ''}" aria-hidden="true"></span><span>${h(tr(`jp.${k}.short`))}</span><span class="meta">${h(tr(p[k] ? 'jp.on' : 'jp.off'))}</span></button>`).join('')}
+      <span class="badge mono" data-testid="judge-policy-conf">${h(tr('jp.confBadge', { pct: pctOf(p.minConfidence) }))}</span>
+      <span class="badge mono" data-testid="judge-policy-ticket-conf">${h(tr('jp.ticketConfBadge', { pct: pctOf(p.ticketFilingMinConfidence) }))}</span>
+      <button type="button" class="btn btn-quiet btn-inline" data-testid="judge-policy-tune" data-action="judge-policy-tune">${icon('settings', 18)}<span>${h(tr('jp.tune'))}</span></button>
+    </div>
+    <p class="meta" data-testid="judge-policy-sync">${h(tr(`jp.sync.${sync}`))}</p>
+  </section>`;
+}
+
+/* ───────────── Parallel agent lanes (Settings → Parallel agents) ───────────── */
+const HOST_REFRESH_MS = 15000;
+const HOST_MIN_GAP_MS = 5000;
+let hostTimer = null;
+let hostFetchedAt = 0;
+
+/** Feed lanes when the factory reports them, otherwise the live board cards over the locally saved maximum. */
+function currentLanes() {
+  const live = S.items.filter(it => workingActivityOf(it).live)
+    .map(it => ({ key: ticketOf(it) || it.link?.label || '', title: cleanTitle(it) }));
+  return normalizeParallelLanes(S.feed, live, S.ws.maxLanes, () => true);
+}
+
+/**
+ * The maximum the picker shows as chosen: an unconfirmed send first, then the factory's setting while its control
+ * card is live, otherwise the locally saved value (so a local-only save never snaps back to the feed's number).
+ */
+function selectedLanes(lanes) {
+  if (S.lanesPending !== null && lanes.source === 'feed' && lanes.configured === S.lanesPending) S.lanesPending = null;
+  if (S.lanesPending !== null) return S.lanesPending;
+  if (lanes.source === 'feed' && findLiveJudgeItem(S.items)) return lanes.configured;
+  return S.ws.maxLanes ?? (lanes.source === 'feed' ? lanes.configured : lanes.total);
+}
+
+function hostSpecLine(host) {
+  const cores = host.perfCores
+    ? `${tr('host.cores', { n: host.cpuCores })} (${tr('host.split', { p: host.perfCores, e: host.effCores })})`
+    : tr('host.cores', { n: host.cpuCores });
+  return [host.cpuModel, cores, host.memTotalGb !== null ? tr('host.mem', { gb: host.memTotalGb }) : ''].filter(Boolean).join(' · ');
+}
+
+function hostMetricHtml(id, label, pct, value) {
+  const known = pct !== null;
+  return `<div class="host-metric">
+    <span class="host-metric-label" id="host-${id}-label">${h(label)}</span>
+    ${known ? `<progress class="meter metric-bar${pct >= 80 ? ' tone-warn' : ''}" max="100" value="${pct}" aria-labelledby="host-${id}-label" aria-describedby="host-${id}-value"></progress>` : ''}
+    <span class="mono host-metric-value" id="host-${id}-value">${h(known ? value : tr('host.na'))}</span>
+  </div>`;
+}
+
+function hostCardHtml(selected) {
+  const host = S.host;
+  const head = `<div class="host-head">
+      <h4 class="judge-policy-label" id="set-host">${h(tr('host.title'))}</h4>
+      <button type="button" class="icon-btn" data-testid="host-refresh" data-action="host-refresh" aria-label="${h(tr('host.refresh'))}"${S.hostLoading ? ' aria-busy="true" aria-disabled="true"' : ''}>${icon('rotate', 18)}</button>
+    </div>`;
+  if (!host) return `<div class="host-card" data-testid="host-card" aria-labelledby="set-host" role="group">${head}<p class="set-note" data-testid="host-fallback">${h(tr('host.fallback'))}</p></div>`;
+  const load = evaluateLanesLoad({ total: selected }, host);
+  const rec = host.recommendedLanes;
+  const atRec = selected === rec;
+  const cpuValue = host.load1 !== null ? tr('host.cpuValue', { pct: host.cpuBusyPct, load: host.load1.toFixed(1) }) : `${host.cpuBusyPct}%`;
+  const memValue = host.memAvailableGb !== null ? tr('host.memValue', { pct: host.memUsedPct, gb: host.memAvailableGb }) : `${host.memUsedPct}%`;
+  const warn = load.overSafe ? tr('host.overSafe', { total: selected, safe: host.maxSafeLanes })
+    : load.overRecommended ? tr('host.overRec', { total: selected, rec }) : '';
+  return `<div class="host-card" data-testid="host-card" aria-labelledby="set-host" role="group">
+    ${head}
+    <p class="meta host-spec" data-testid="host-spec">${h(hostSpecLine(host))}</p>
+    <div class="host-metrics">
+      ${hostMetricHtml('cpu', tr('host.cpu'), host.cpuBusyPct, cpuValue)}
+      ${hostMetricHtml('mem', tr('host.memUse'), host.memUsedPct, memValue)}
+    </div>
+    <div class="lanes-rec" data-testid="lanes-rec" data-level="${load.level}">
+      <p class="lanes-rec-title">${h(tr('host.rec', { n: rec }))}${load.cpuHigh ? ` <span class="badge" data-testid="host-cpu-high">${h(tr('host.cpuHigh'))}</span>` : ''}</p>
+      <p class="meta">${h(tr('host.recDetail', { comfort: host.comfortableLanes, safe: host.maxSafeLanes }))}</p>
+      ${warn ? `<p class="lanes-warn" data-testid="lanes-warn">${icon('alert', 18)}<span>${h(warn)}</span></p>` : ''}
+      <button type="button" class="btn${atRec ? ' btn-quiet' : ''}" data-testid="lanes-apply-recommended" data-action="lanes-apply-recommended" data-id="${rec}"${atRec || S.lanesSending ? ' aria-disabled="true"' : ''}>${h(atRec ? tr('host.applied') : tr('host.apply', { n: rec }))}</button>
+    </div>
+  </div>`;
+}
+
+function parallelSettingsInner() {
+  const lanes = currentLanes();
+  const selected = selectedLanes(lanes);
+  const live = findLiveJudgeItem(S.items);
+  const rec = S.host?.recommendedLanes ?? null;
+  const filled = Math.min(lanes.busy, lanes.total);
+  const shown = lanes.activeKeys.slice(0, 6);
+  const extra = lanes.activeKeys.length - shown.length;
+  const opts = [];
+  for (let n = LANES_RANGE.min; n <= LANES_RANGE.max; n++) opts.push(n);
+  return `
+    <h3 class="sub-title" id="set-parallel-title" tabindex="-1">${h(tr('lanes.title'))}</h3>
+    <p class="set-note">${h(tr('lanes.intro'))}</p>
+    <div class="lanes-now" data-testid="lanes-now">
+      <p class="lanes-readout" data-testid="lanes-readout">${h(lanes.busy > 0 ? tr('lanes.busy', { busy: lanes.busy, total: lanes.total }) : tr('lanes.idle', { total: lanes.total }))}</p>
+      <span class="lane-slots" role="img" aria-label="${h(tr('lanes.slotsAria', { busy: lanes.busy, total: lanes.total }))}">${Array.from({ length: lanes.total }, (_, i) => `<span class="lane-slot${i < filled ? ' is-busy' : ''}"></span>`).join('')}</span>
+    </div>
+    ${shown.length ? `<div class="lanes-active"><span class="meta" id="lanes-active-label">${h(tr('lanes.active'))}</span>
+      <ul class="lane-keys" aria-labelledby="lanes-active-label">${shown.map(k => `<li><span class="badge lane-key" title="${h(tr('lanes.activeChip', { key: k }))}"><span class="lane-key-dot" aria-hidden="true"></span><span class="mono">${h(k)}</span></span></li>`).join('')}${extra > 0 ? `<li><span class="badge">${h(tr('lanes.more', { n: extra }))}</span></li>` : ''}</ul></div>` : ''}
+    <p class="meta">${h(tr(lanes.source === 'feed' ? 'lanes.sourceFeed' : 'lanes.sourceLocal'))}</p>
+    <h4 class="judge-policy-label" id="set-lanes-max">${h(tr('lanes.max'))}</h4>
+    <div class="seg lanes-picker" role="group" aria-labelledby="set-lanes-max">${opts.map(n => `<button type="button" class="seg-btn lane-opt" data-action="lanes-set" data-id="${n}" data-testid="lanes-opt-${n}" aria-pressed="${selected === n}" aria-label="${h(tr(n === rec ? 'lanes.optRec' : 'lanes.opt', { n }))}"${S.lanesSending ? ' aria-disabled="true"' : ''}><span class="mono">${n}</span>${n === rec ? '<span class="rec-dot" aria-hidden="true"></span>' : ''}</button>`).join('')}</div>
+    ${rec !== null ? `<p class="meta lanes-legend"><span class="rec-dot" aria-hidden="true"></span>${h(tr('lanes.recMark'))}</p>` : ''}
+    <p class="set-note">${h(tr(live ? 'lanes.noteLive' : 'lanes.noteLocal'))}${S.lanesPending !== null ? ` · ${h(tr('lanes.pending', { n: S.lanesPending }))}` : ''}</p>
+    ${hostCardHtml(selected)}`;
+}
+
+function parallelSettingsHtml() {
+  return `<section class="set lanes-set" id="set-parallel" data-testid="settings-parallel" aria-labelledby="set-parallel-title">${parallelSettingsInner()}</section>`;
+}
+
+/** Repaint only the Parallel agents section, so a background refresh never disturbs other Settings controls. */
+function paintParallelSettings() {
+  for (const host of [$('#settings')?.open ? $('#settings') : null, WINDOW_KIND === 'settings' ? $('#standalone') : null]) {
+    const section = host?.querySelector('#set-parallel');
+    if (section) preserve(section, () => { section.innerHTML = parallelSettingsInner(); });
+  }
+}
+
+const settingsVisible = () => WINDOW_KIND === 'settings' || Boolean($('#settings')?.open);
+
+/** Re-read CPU/memory telemetry from GET /api/workspace without touching the saved workspace state. */
+async function refreshHost({ manual = false } = {}) {
+  if (S.hostLoading || (!manual && Date.now() - hostFetchedAt < HOST_MIN_GAP_MS)) return;
+  S.hostLoading = true;
+  paintParallelSettings();
+  try {
+    const data = await api('/api/workspace');
+    S.host = normalizeHostTelemetry(data?.host);
+    hostFetchedAt = Date.now();
+  } catch (err) {
+    if (manual) toast(tr('toast.hostFail', { err: err?.message || String(err) }));
+  } finally {
+    S.hostLoading = false;
+    paintParallelSettings();
+  }
+}
+
+/** Refresh now and every HOST_REFRESH_MS while Settings stays open; the timer stops itself once it closes. */
+function watchHost() {
+  void refreshHost();
+  if (hostTimer) return;
+  hostTimer = setInterval(() => {
+    if (!settingsVisible()) { clearInterval(hostTimer); hostTimer = null; return; }
+    if (!document.hidden) void refreshHost();
+  }, HOST_REFRESH_MS);
+}
+
+/** Save the maximum locally and, when the factory control card is live, send exactly one `lanes <N>` reply. */
+async function setMaxLanes(value) {
+  let command;
+  try { command = formatLanesCommand(value); } catch { return; }
+  const n = Number(command.slice('lanes '.length));
+  if (S.lanesSending || n === selectedLanes(currentLanes())) return;
+  S.ws.maxLanes = n;
+  persistWorkspace(true);
+  const live = findLiveJudgeItem(S.items);
+  if (!live) {
+    toast(tr('toast.lanesLocal', { n }));
+    renderAutomation();
+    paintParallelSettings();
+    return;
+  }
+  S.lanesPending = n;
+  S.lanesSending = true;
+  paintParallelSettings();
+  try {
+    await sendItemOp('reply', live.item, { text: command });
+    toast(tr('toast.lanesSent', { n }));
+  } catch (err) {
+    S.lanesPending = null;
+    toast(tr('toast.lanesSendFail', { n, err: err?.message || String(err) }));
+  } finally {
+    S.lanesSending = false;
+    renderAutomation();
+    paintParallelSettings();
+  }
+}
+
+const judgeConfExplain = pct => tr('jp.confExplain', { pct });
+
+function judgePolicySettingsHtml() {
+  const saved = normalizeJudgePolicy(S.ws.judgePolicy);
+  const draft = normalizeJudgePolicy(S.judgeDraft || saved);
+  const dirty = !judgePoliciesMatch(draft, saved);
+  const live = findLiveJudgeItem(S.items);
+  const mode = live ? live.mode : S.ws.judgeMode;
+  const modes = live ? ['on', ...(live.shadowLabel ? ['shadow'] : []), 'off'] : ['on', 'shadow', 'off'];
+  const sync = judgePolicySyncState(saved);
+  const slider = key => {
+    const { min, max, step } = JUDGE_CONFIDENCE_RANGE[key];
+    const v = pctOf(draft[key]);
+    return `<div class="field judge-conf">
+      <label for="jp-${key}">${h(tr(`jp.${key}`))}</label>
+      <div class="range-row">
+        <input type="range" id="jp-${key}" data-testid="jp-${key}" data-judge-conf="${key}" min="${min}" max="${max}" step="${step}" value="${v}" aria-describedby="jp-${key}-explain">
+        <output class="mono range-val" id="jp-${key}-out" for="jp-${key}">${v}%</output>
+      </div>
+      <p class="set-note" id="jp-${key}-explain">${h(judgeConfExplain(v))}</p>
+    </div>`;
+  };
+  return `<section class="set judge-policy" id="set-judge-policy" data-testid="judge-policy-settings" aria-labelledby="set-judge">
+    <h3 class="sub-title" id="set-judge" tabindex="-1">${h(tr('jp.title'))}</h3>
+    <p class="set-note">${h(tr('jp.intro'))}</p>
+    <h4 class="judge-policy-label" id="set-judge-mode">${h(tr('jp.mode'))}</h4>
+    <div class="seg" role="group" aria-labelledby="set-judge-mode">${modes.map(m => `<button type="button" class="seg-btn" data-testid="set-judge-mode-${m}" data-action="judge-mode" data-id="${m}" aria-pressed="${mode === m}">${h(tr(`jp.mode.${m}`))}</button>`).join('')}</div>
+    <p class="set-note">${h(tr(live ? 'jp.modeLive' : 'jp.modeLocal'))}${live?.pending ? ` · ${h(tr('auto.judgePending'))}` : ''}</p>
+    <h4 class="judge-policy-label">${h(tr('jp.switches'))}</h4>
+    <div class="judge-switches">${JUDGE_POLICY_SWITCHES.map(k => switchRow('judge-policy-switch', k, draft[k], tr(`jp.${k}`), tr(`jp.${k}.desc`))).join('')}</div>
+    <h4 class="judge-policy-label">${h(tr('jp.thresholds'))}</h4>
+    <p class="set-note">${h(tr('jp.thresholdNote'))}</p>
+    ${JUDGE_CONF_KEYS.map(slider).join('')}
+    <div class="judge-apply">
+      <button type="button" class="btn btn-primary" data-testid="judge-policy-apply" data-action="judge-policy-apply">${h(tr(live ? 'jp.applyLive' : 'jp.applyLocal'))}</button>
+      ${dirty ? `<button type="button" class="btn btn-quiet" data-action="judge-policy-revert">${h(tr('jp.revert'))}</button>` : ''}
+      <span class="meta" id="jp-dirty" data-testid="judge-policy-dirty" ${dirty ? '' : 'hidden'}>${h(tr('jp.dirty'))}</span>
+    </div>
+    <p class="meta" data-testid="judge-policy-sync-settings">${h(tr(`jp.sync.${sync}`))}</p>
+    <p class="set-note mono judge-cmd">${h(formatJudgePolicyCommand(draft))}</p>
+  </section>`;
+}
+
+/** Live slider feedback without a re-render, so dragging never loses focus or sends anything. */
+function updateJudgeConfLive(input) {
+  const key = input.dataset.judgeConf;
+  if (!JUDGE_CONF_KEYS.includes(key)) return;
+  const base = normalizeJudgePolicy(S.judgeDraft || S.ws.judgePolicy);
+  S.judgeDraft = normalizeJudgePolicy({ ...base, [key]: Number(input.value) / 100 }, base);
+  const v = pctOf(S.judgeDraft[key]);
+  const out = document.getElementById(`jp-${key}-out`);
+  if (out) out.textContent = `${v}%`;
+  const explain = document.getElementById(`jp-${key}-explain`);
+  if (explain) explain.textContent = judgeConfExplain(v);
+  const cmd = input.closest('.judge-policy')?.querySelector('.judge-cmd');
+  if (cmd) cmd.textContent = formatJudgePolicyCommand(S.judgeDraft);
+  const dirty = document.getElementById('jp-dirty');
+  if (dirty) dirty.hidden = judgePoliciesMatch(S.judgeDraft, S.ws.judgePolicy);
+}
+
+/** Save the policy to workspace.json and, when a live judge card exists, send exactly one `policy …` reply. */
+async function saveJudgePolicy(next, { draft = null } = {}) {
+  const policy = normalizeJudgePolicy({ ...next, updatedAt: new Date().toISOString() });
+  S.ws.judgePolicy = policy;
+  S.judgeDraft = draft && !judgePoliciesMatch(draft, policy) ? normalizeJudgePolicy(draft) : null;
+  persistWorkspace(true);
+  const live = findLiveJudgeItem(S.items);
+  if (live) {
+    const command = formatJudgePolicyCommand(policy);
+    try {
+      await sendItemOp('reply', live.item, { text: command });
+      toast(tr('toast.judgePolicySent', { command }));
+    } catch (err) {
+      toast(tr('toast.judgePolicySendFail', { err: err?.message || String(err) }));
+    }
+  } else {
+    toast(tr('toast.judgePolicySaved'));
+  }
+  renderAutomation();
+  renderSettingsHost();
+}
+
+function renderJudgePanel(j, liveJudge) {
+  const mode = judgeModeOf(j, liveJudge);
+  const acc = j.accuracy;
+  const filter = JUDGE_FILTERS.includes(S.judgeFilter) ? S.judgeFilter : 'all';
+  const shown = filterJudgeVerdicts(j.recent, filter);
+  const modes = liveJudge ? ['on', ...(liveJudge.shadowLabel ? ['shadow'] : []), 'off'] : [];
+  const accHtml = !acc ? `<p class="meta">${h(tr('judge.accuracyNone'))}</p>`
+    : acc.state === 'collecting'
+      ? `<p class="judge-acc"><meter class="meter wide" min="0" max="${acc.minDecided}" value="${Math.min(acc.decided, acc.minDecided)}" aria-label="${h(tr('judge.accuracyCollecting', { n: acc.decided, min: acc.minDecided }))}"></meter><span class="meta">${h(tr('judge.accuracyCollecting', { n: acc.decided, min: acc.minDecided }))}</span></p>`
+      : `<p class="judge-acc"><meter class="meter wide${acc.short ? ' tone-risk' : ''}" min="0" max="100" value="${acc.ratePct}"${acc.thresholdPct !== null ? ` low="${acc.thresholdPct}" optimum="100"` : ''} aria-label="${h(tr('judge.accuracyAria'))}"></meter><span class="mono">${h(tr('judge.accuracyRate', { rate: acc.ratePct, n: acc.decided }))}</span>${acc.short && acc.thresholdPct !== null ? `<span class="tone-risk">${h(tr('judge.accuracyShort', { pct: acc.thresholdPct }))}</span>` : ''}${acc.action ? `<span class="meta mono">${h(acc.action)}</span>` : ''}</p>`;
+  return `
+    ${judgePolicySummaryHtml()}
+    <section class="plate judge-plate" aria-labelledby="judge-how">
+      <div class="judge-how">
+        <h2 class="sub-title" id="judge-how">${h(tr('judge.howTitle'))}</h2>
+        <ol class="judge-rules">
+          <li>${h(tr('judge.rule1'))}</li>
+          <li>${h(tr('judge.rule2'))}</li>
+          <li>${h(tr('judge.rule3'))}</li>
+          <li>${h(tr('judge.rule4', { pct: j.minConfidencePct }))}</li>
+        </ol>
+        ${j.rulesSummary.length ? `<details class="fold" data-keep="judge-rules-feed" ${S.open.has('judge-rules-feed') ? 'open' : ''}>
+          <summary><span>${h(tr('judge.rulesFeed'))}</span>${icon('down', 18, 'chev')}</summary>
+          <ul class="judge-rules-feed">${j.rulesSummary.map(r => `<li>${h(r)}</li>`).join('')}</ul>
+        </details>` : ''}
+      </div>
+      <div class="judge-state">
+        ${modes.length ? `<div class="seg judge-mode" role="group" aria-label="${h(tr('judge.modeAria'))}">${modes.map(m => `<button type="button" class="seg-btn" data-testid="judge-mode-${m}" data-action="judge-mode" data-id="${m}" aria-pressed="${mode === m}">${h(tr(`judge.mode.${m}`))}</button>`).join('')}</div>`
+          : `<p><span class="badge${mode === 'on' ? ' tone-live' : ''}">${h(tr(`judge.mode.${mode}`))}</span></p>`}
+        <p class="meta">${h(tr(`judge.modeHint.${mode}`))}${liveJudge?.pending ? ` · ${h(tr('auto.judgePending'))}` : ''}</p>
+        ${modes.length ? '' : `<p class="meta">${h(tr('judge.modeReadOnly'))}</p>`}
+        <h3 class="judge-stats-title">${h(tr('judge.statsTitle', { days: j.stats.windowDays }))}</h3>
+        <dl class="judge-stats">
+          <div><dt>${h(tr('judge.stat.total'))}</dt><dd class="mono">${j.stats.total}</dd></div>
+          <div><dt>${h(tr('judge.stat.applied'))}</dt><dd class="mono">${j.stats.applied}</dd></div>
+          <div><dt>${h(tr('judge.stat.escalated'))}</dt><dd class="mono">${j.stats.escalated}</dd></div>
+          <div><dt>${h(tr('judge.stat.avgConf'))}</dt><dd class="mono">${j.stats.confidenceAvg === null ? '—' : `${Math.round(j.stats.confidenceAvg * 100)}%`}</dd></div>
+          ${j.stats.costUsd !== null ? `<div><dt>${h(tr('judge.stat.cost'))}</dt><dd class="mono">${h(fmtCost(j.stats.costUsd))}</dd></div>` : ''}
+        </dl>
+        <h3 class="judge-stats-title">${h(tr('judge.accuracy', { days: acc?.windowDays || j.stats.windowDays }))}</h3>
+        ${accHtml}
+      </div>
+    </section>
+    <h2 class="sub-title">${h(tr('judge.listTitle'))}</h2>
+    <div class="seg judge-filter" role="group" aria-label="${h(tr('judge.filterAria'))}">
+      ${JUDGE_FILTERS.map(f => `<button type="button" class="seg-btn" data-testid="judge-filter-${f}" data-action="judge-filter" data-id="${f}" aria-pressed="${filter === f}">${h(tr(`judge.filter.${f}`))} <span class="count">${filterJudgeVerdicts(j.recent, f).length}</span></button>`).join('')}
+    </div>
+    ${!j.recent.length ? `<p class="empty-line">${h(tr('judge.empty'))}</p>`
+      : !shown.length ? `<p class="empty-line">${h(tr('judge.emptyFilter'))}</p>`
+      : `<ul class="list">${shown.slice(0, 50).map(verdictItemHtml).join('')}</ul>`}`;
+}
+
+function discoveryItemHtml(d) {
+  const open = d.todoId ? itemById(d.todoId) : null;
+  const jira = d.jiraUrl ? { label: d.jiraKey || 'Jira', url: d.jiraUrl } : d.jiraKey ? ticketUrlByKey(d.jiraKey) : null;
+  const keepKey = `disc:${d.id}`;
+  const action = jira ? ticketAnchorHtml(jira)
+    : open && !open.done ? `<button type="button" class="btn btn-quiet" data-action="goto-decision" data-id="${h(open.id)}">${h(tr('disc.approve'))}</button>`
+    : d.jiraKey ? `<span class="mono">${h(d.jiraKey)}</span>` : '';
+  return `<li class="li discovery">
+    <span class="li-main">
+      <span class="discovery-impact">${h(d.userImpact || d.title)}</span>
+      ${d.userImpact && d.title && d.title !== d.userImpact ? `<span class="meta">${h(d.title)}</span>` : ''}
+      <span class="verdict-badges">
+        <span class="${DISC_STATUS_CLASS[d.status]}">${h(tr(`disc.status.${d.status}`))}</span>
+        ${d.service ? `<span class="phase-pill phase-general">${h(d.service)}</span>` : ''}
+        ${d.confidencePct !== null ? `<span class="badge mono" title="${h(tr('judge.confidence'))}"><span class="vh">${h(tr('judge.confidence'))} </span>${d.confidencePct}%</span>` : ''}
+        ${d.label ? `<span class="badge badge-origin mono">${h(d.label)}</span>` : ''}
+      </span>
+      <span class="meta-line"><span class="mono">${h(fmtAt(d.at))}</span>${d.source ? `<span class="sep">${h(d.source)}</span>` : ''}</span>
+      ${verdictFoldHtml(d, keepKey, { summary: tr('disc.reasoning'), extra: [[tr('disc.evidence'), d.evidenceSummary]] })}
+    </span>
+    ${action ? `<span class="discovery-action">${action}</span>` : ''}
+  </li>`;
+}
+
+function renderDiscoveriesPanel(d) {
+  const scout = S.ws.schedules.find(j => j.id === 'prod-scout');
+  const scoutFeed = scout ? normalizeFeedJobs(S.feed)[scout.id] : null;
+  const scoutLive = jobLiveState(scoutFeed);
+  return `
+    ${scout ? `<div class="strip disc-strip">
+      <p class="strip-text"><span>${h(schedDisplay(scout).name)}</span><span class="meta">${h(scout.enabled ? tr('auto.modeScheduled') : tr('auto.modeManual'))}${scoutLive ? ` · ${h(scoutLive.text)}` : ''}</span></p>
+      <div class="strip-actions">${jobRunButtonHtml(scout, scoutFeed, 'btn btn-primary', tr('disc.scanNow'))}</div>
+    </div>` : ''}
+    <dl class="facts facts-auto">
+      <div><dt>${h(tr('disc.mode'))}</dt><dd>${h(tr(`disc.mode.${d.mode}`))}</dd></div>
+      <div><dt>${h(tr('disc.lastScan'))}</dt><dd class="mono">${d.lastScanAt ? h(fmtAt(d.lastScanAt)) : h(tr('disc.never'))}</dd></div>
+      <div><dt>${h(tr('disc.cap'))}</dt><dd class="mono">${h(tr('disc.capValue', { d: d.cap.dailyUsed, dmax: d.cap.daily, w: d.cap.weeklyUsed, wmax: d.cap.weekly }))}</dd></div>
+      <div><dt>${h(tr('disc.minConf'))}</dt><dd class="mono">${h(tr('disc.minConfValue', { pct: d.minConfidencePct }))}</dd></div>
+      <div><dt>${h(tr('disc.label'))}</dt><dd><span class="badge badge-origin mono">${h(d.label)}</span></dd></div>
+    </dl>
+    <h2 class="sub-title">${h(tr('disc.listTitle'))} <span class="count">${d.recent.length}</span></h2>
+    ${d.recent.length ? `<ul class="list">${d.recent.slice(0, 50).map(discoveryItemHtml).join('')}</ul>` : `<p class="empty-line">${h(tr('disc.empty'))}</p>`}`;
+}
+
+function judgeFoldHtml(item, scope) {
+  const ti = ticketInfoOf(item);
+  const key = ticketOf(item) || item?.link?.label || ti?.label || '';
+  const verdicts = judgeVerdictsForKey(S.feed, key);
+  if (!verdicts.length) return '';
+  const v = verdicts[0];
+  const keepKey = `judge:${scope}:${key}`;
+  const summary = `${tr('judge.foldSummary', { n: verdicts.length, verdict: tr(`judge.verdict.${v.decision}`) })}${v.confidencePct !== null ? ` (${v.confidencePct}%)` : ''}`;
+  const rows = [[tr('judge.against'), v.against], [tr('judge.why'), v.why], [tr('judge.humanNeeded'), v.humanNeeded]].filter(([, text]) => text);
+  return `<details class="fold judge-fold" data-testid="judge-fold" data-keep="${h(keepKey)}" ${S.open.has(keepKey) ? 'open' : ''}>
+    <summary><span>${h(summary)}</span>${icon('down', 18, 'chev')}</summary>
+    <div class="judge-fold-body">
+      <p class="meta-line"><span class="mono">${h(fmtAt(v.at))}</span><span class="sep">${h(tr(`judge.kind.${v.kind}`))}</span>${v.option ? `<span class="sep">${h(tr('judge.option', { opt: v.option }))}</span>` : ''}</p>
+      <span class="verdict-badges">${verdictBadgesHtml(v)}</span>
+      ${rows.length ? `<dl class="why">${rows.map(([dt, dd]) => `<div><dt>${h(dt)}</dt><dd class="plain-text">${h(dd)}</dd></div>`).join('')}</dl>` : ''}
+      ${WINDOW_KIND ? '' : `<button type="button" class="btn btn-quiet btn-inline" data-action="goto-judge">${h(tr('judge.viewAll'))}</button>`}
+    </div>
+  </details>`;
+}
+
+/** Live run state from feed.jobs: label and tone class, or null when the feed says nothing useful. */
+function jobLiveState(feedJob) {
+  if (!feedJob) return null;
+  if (feedJob.status === 'running' || feedJob.status === 'queued') return { text: tr('auto.jobRunning'), cls: 'tone-live' };
+  if (feedJob.status === 'ok') return { text: feedJob.finishedAt ? tr('auto.jobDone', { at: fmtAt(feedJob.finishedAt) }) : tr('auto.jobDone', { at: '' }).replace(/\s*·\s*$/, ''), cls: '' };
+  if (feedJob.status === 'fail') return { text: tr('auto.jobFailed'), cls: 'tone-risk' };
+  return null;
+}
+
+function jobRunButtonHtml(j, feedJob, cls = 'btn btn-quiet', label = tr('auto.noteRun')) {
+  const busy = S.jobRuns.has(j.id) || feedJob?.status === 'running' || feedJob?.status === 'queued';
+  return `<button type="button" class="${cls}" data-testid="job-run-${h(j.id)}" data-action="job-run" data-id="${h(j.id)}"${busy ? ' disabled aria-busy="true"' : ''}>${h(busy ? tr('auto.running') : label)}</button>`;
+}
+
+function jobRowHtml(j, feedJob) {
+  const adv = advisorById(j.ownerAdvisorId);
+  const sd = schedDisplay(j);
+  const live = jobLiveState(feedJob);
+  const tipId = `job-tip-${j.id}`;
+  const title = sd.desc
+    ? `<span class="job-title-wrap"><button type="button" class="job-title-btn" aria-describedby="${h(tipId)}" title="${h(sd.desc)}">${h(sd.name)} <span class="job-info-mark" aria-hidden="true">?</span></button><span class="job-tip" id="${h(tipId)}" role="tooltip">${h(sd.desc)}</span></span>`
+    : `<span>${h(sd.name)}</span>`;
+  return `<li class="li job" data-testid="job-${h(j.id)}">
+    <span class="li-main">${title}
+      <span class="meta">${h(sd.cadence)} · ${h(handleOf(j.ownerAdvisorId))} · ${h(modelTag(adv?.model, adv?.effort))}${j.lastRequestedAt ? ` · ${h(tr('auto.lastReq', { at: j.lastRequestedAt }))}` : ''}</span>
+      ${live ? `<span class="meta job-live"><span class="status ${live.cls}">${h(live.text)}</span>${feedJob.summary ? `<span class="job-summary">${h(feedJob.summary)}</span>` : ''}</span>` : ''}
+    </span>
+    <span class="status${j.enabled ? ' tone-live' : ''}">${h(j.enabled ? tr('auto.modeScheduled') : tr('auto.modeManual'))}</span>
+    <button type="button" class="switch-row switch-only" role="switch" aria-checked="${Boolean(j.enabled)}" data-action="job-toggle" data-id="${h(j.id)}"><span class="vh">${h(sd.name)}</span><span class="switch" aria-hidden="true"></span></button>
+    ${jobRunButtonHtml(j, feedJob)}
+  </li>`;
+}
+
+function renderAutoSubpanel({ feedJudge = null, disc = null, liveJudge = null } = {}) {
+  if (S.autoView === 'judge' && feedJudge) return renderJudgePanel(feedJudge, liveJudge);
+  if (S.autoView === 'discoveries' && disc) return renderDiscoveriesPanel(disc);
   if (S.autoView === 'jobs') {
-    return `<ul class="list">${S.ws.schedules.map(j => {
-      const adv = advisorById(j.ownerAdvisorId);
-      const sd = schedDisplay(j);
-      return `<li class="li job">
-        <span class="li-main"><span>${h(sd.name)}</span><span class="meta">${h(sd.cadence)} · ${h(handleOf(j.ownerAdvisorId))} · ${h(modelTag(adv?.model, adv?.effort))}${j.lastRequestedAt ? ` · ${h(tr('auto.lastReq', { at: j.lastRequestedAt }))}` : ''}</span></span>
-        <span class="status${j.enabled ? ' tone-live' : ''}">${h(j.enabled ? tr('auto.enabled') : tr('auto.paused'))}</span>
-        <button type="button" class="switch-row switch-only" role="switch" aria-checked="${Boolean(j.enabled)}" data-action="job-toggle" data-id="${h(j.id)}"><span class="vh">${h(sd.name)}</span><span class="switch" aria-hidden="true"></span></button>
-        <button type="button" class="btn btn-quiet" data-action="job-run" data-id="${h(j.id)}">${h(tr('run'))}</button>
-      </li>`;
-    }).join('')}</ul>`;
+    const feedJobs = normalizeFeedJobs(S.feed);
+    return `<p class="auto-note">${h(tr('auto.jobsNote'))}</p><ul class="list jobs-list">${S.ws.schedules.map(j => jobRowHtml(j, feedJobs[j.id])).join('')}</ul>`;
   }
   if (S.autoView === 'limits') {
     const health = Array.isArray(S.feed?.health) ? S.feed.health : [];
@@ -1861,7 +3471,7 @@ function renderAutoSubpanel() {
         <dl>${(card.rows || []).map(r => `<dt>${h(r.label)}</dt><dd class="${r.level === 'bad' ? 'tone-risk' : r.level === 'ok' ? 'tone-live' : ''}">${h(r.value)}</dd>`).join('')}</dl>
       </section>`).join('')}</div>` : `<p class="empty-line">${h(tr('auto.healthEmpty'))}</p>`}`;
   }
-  const runs = Array.isArray(S.feed?.runs) ? S.feed.runs.slice(0, 40) : [];
+  const runs = sortRunsNewestFirst(S.feed?.runs).slice(0, 40);
   if (!runs.length) return `<p class="empty-line">${h(tr('auto.runsEmpty'))}</p>`;
   return `<ul class="list">${runs.map(r => {
     const ti = ticketUrlByKey(r.key);
@@ -1917,7 +3527,12 @@ function renderSkills() {
 /* ───────────── Detail Views (Task, Bot, Org, Settings) for Drawer / Sheet / Standalone Window ───────────── */
 function renderActiveLayer(host, kind = S.layer.kind, id = S.layer.id) {
   if (!host) return;
-  if (kind === 'task') renderTaskDetail(host, id);
+  host.dataset.kind = kind || '';
+  if (kind === 'adv-settings') renderAdvSettings(host);
+  else if (kind === 'adv-goals') renderAdvGoals(host);
+  else if (kind === 'adv-ask') renderAdvAsk(host);
+  else if (kind === 'adv-evidence') renderAdvEvidence(host);
+  else if (kind === 'task') renderTaskDetail(host, id);
   else if (kind === 'bot') renderBotDetail(host, id || S.chat.advisorId);
   else if (kind === 'org') renderOrgDetail(host);
   else if (kind === 'settings') renderSettingsContent(host);
@@ -1957,6 +3572,8 @@ function renderTaskDetail(host, id) {
   const memo = S.appState.memos?.[item.id] ?? S.ws.memosByItemId?.[item.id] ?? '';
   const runs = feedRunsFor(item);
   const confirmingDel = S.board.confirmDelete === item.id;
+  if (item.brief || item.sdlc) ensureArtifact(item.id);
+  const evImgs = evidenceFor(item);
 
   preserve(host, () => {
     host.innerHTML = `
@@ -1973,7 +3590,10 @@ function renderTaskDetail(host, id) {
               <input id="edit-title-input" name="title" value="${h(item.title)}" data-fresh="1">
               <button type="submit" class="btn">${h(tr('save'))}</button>
               <button type="button" class="btn btn-quiet" data-action="cancel-edit-title">${h(tr('cancel'))}</button>
-            </form>` : `<h2 id="layer-title">${h(item.title)}</h2>`}
+            </form>` : (() => {
+              const shown = FACTORY_FIX_TAG_RX.test(String(item.title || '').trim()) ? cleanTitle(item, ti) : item.title;
+              return `<h2 id="layer-title"${shown !== item.title ? ` title="${h(item.title)}"` : ''}>${h(shown)}</h2>`;
+            })()}
         </div>
         ${layerCloseBtn(host)}
       </header>
@@ -1985,7 +3605,11 @@ function renderTaskDetail(host, id) {
           ${WINDOW_KIND ? '' : `<button type="button" class="btn btn-primary" data-action="goto-decision" data-id="${h(item.id)}">${h(tr('task.openInbox'))}</button>`}
         </div>` : ''}
 
+        ${evidenceGalleryHtml(evImgs, { compact: true, heading: tr('ev.taskTitle') })}
+
         ${renderTerminalCard(item)}
+
+        ${judgeFoldHtml(item, 'task')}
 
         ${subs.length ? `
           <section aria-labelledby="lanes-title">
@@ -2042,6 +3666,7 @@ function renderTaskDetail(host, id) {
         </section>
       </div>`;
   });
+  hydrateEvidenceImages(host);
 }
 
 function renderBotDetail(host, advisorId) {
@@ -2158,6 +3783,8 @@ function renderSettingsContent(host) {
           <div class="field"><label for="app-font">${h(tr('set.fontLabel'))}</label>
             <select id="app-font" data-change="app-font"><option value="">${h(tr('set.fontDefault'))}</option>${S.appState.fonts.map(f => `<option value="${h(f.file)}" ${S.appState.font === f.file ? 'selected' : ''}>${h(f.name)}</option>`).join('')}</select>
           </div></section>` : ''}
+        ${parallelSettingsHtml()}
+        ${judgePolicySettingsHtml()}
         <section class="set" aria-labelledby="set-menu"><h3 class="sub-title" id="set-menu">${h(tr('set.menuOrder'))}</h3>
           <ol class="list">${p.menuOrder.map((id, i, arr) => {
             const hidden = p.menuHidden.includes(id);
@@ -2273,7 +3900,7 @@ async function handleGoalRevise(goalId, feedback) {
 }
 
 /* ───────────── Mutations against Real sdlc-kit Server ───────────── */
-async function submitDecompose(raw) {
+async function submitDecompose(raw, { clearInput = false } = {}) {
   const text = String(raw || '').trim();
   const err = $('#decompose-error');
   if (!text) {
@@ -2283,6 +3910,11 @@ async function submitDecompose(raw) {
   }
   try {
     const res = await api('/api/items', { method: 'POST', body: { text } });
+    if (clearInput) {
+      const input = $('#decompose-input');
+      if (input) input.value = '';
+      S.carriedDrafts.add = '';
+    }
     applyPayload(res);
     const created = [...S.items].reverse().find(it => !it.done && it.title === text) || S.items[0];
     if (created) {
@@ -2293,8 +3925,9 @@ async function submitDecompose(raw) {
       persistWorkspace(true);
       toast(tr('toast.decomposeStarted', { n: plan.subtasks.length, who: handleOf(plan.leadAdvisorId) }));
     }
-    S.board.composer = false;
+    if (clearInput) S.board.composer = false;
     if (S.tab !== 'board') setTab('board'); else renderBoard();
+    tellUnsent();
   } catch (e) {
     toast(tr('toast.taskAddFail', { err: e.message }));
   }
@@ -2336,6 +3969,7 @@ async function askAi(item, question) {
   const engine = entry.engine || entry.engines?.[0]?.id || 'claude';
   entry.messages = [...(entry.messages || []), { role: 'you', text: question }];
   entry.streaming = true;
+  tellUnsent();
   entry.text = '';
   entry.step = { kind: 'think' };
   entry.error = '';
@@ -2372,6 +4006,7 @@ async function askAi(item, question) {
     entry.step = null;
     S.asks.set(item.id, entry);
     if (S.tab === 'inbox' && S.inbox.id === item.id) renderInbox();
+    tellUnsent();
   }
 }
 
@@ -2511,9 +4146,13 @@ function renderAll() {
     renderOpenDetail();
     return;
   }
+  reconcileInboxSelection();
   renderNav();
+  renderTopBanners();
   renderCurrentPanel();
+  applyCarriedToDom();
   renderOpenDetail();
+  tellUnsent();
 }
 
 /* ───────────── Actions Map ───────────── */
@@ -2525,7 +4164,22 @@ const ACTIONS = {
     renderSettingsContent(dlg);
     openLayer(dlg);
     dlg.querySelector('.drawer-close')?.focus();
+    watchHost();
   },
+  'open-settings-parallel': () => {
+    if (WINDOW_KIND === 'settings') { $('#set-parallel-title')?.focus(); return; }
+    const dlg = $('#settings');
+    if (!dlg) return;
+    renderSettingsContent(dlg);
+    openLayer(dlg);
+    const head = dlg.querySelector('#set-parallel-title');
+    head?.scrollIntoView({ block: 'start' });
+    head?.focus({ preventScroll: true });
+    watchHost();
+  },
+  'lanes-set': el => setMaxLanes(Number(el.dataset.id)),
+  'lanes-apply-recommended': () => { if (S.host) return setMaxLanes(S.host.recommendedLanes); },
+  'host-refresh': () => refreshHost({ manual: true }),
   'close-layer': el => closeLayer(el.closest('dialog')),
   'skip-main': () => { $('#main')?.focus(); },
   'open-ticket': (el, e) => { e.preventDefault(); openTicket(el.dataset.url || el.getAttribute('href')); },
@@ -2565,12 +4219,15 @@ const ACTIONS = {
   },
   'menu-reset': () => {
     S.ws.prefs = structuredClone({ ...DEFAULT_PREFS });
+    S.board.kanbanGroup = S.ws.prefs.kanbanGroup;
     persistWorkspace(true); renderAll();
     toast(tr('toast.settingsReset'));
   },
 
   /* Decision Inbox */
   'select-decision': el => {
+    const switched = el.dataset.id !== S.inbox.id;
+    if (switched) stashInboxDrafts(true);
     S.inbox.id = el.dataset.id;
     S.inbox.composerLine = null;
     const it = itemById(el.dataset.id);
@@ -2578,8 +4235,11 @@ const ACTIONS = {
     if (ti) followTicket(ti.url);
     ensureArtifact(el.dataset.id);
     renderInbox();
+    // Only a different decision brings its question into view; re-clicking the current one keeps the scroll.
+    if (switched) $('#decision-q')?.scrollIntoView({ block: 'nearest' });
   },
   'goto-decision': el => {
+    if (el.dataset.id !== S.inbox.id) stashInboxDrafts(true);
     S.inbox.id = el.dataset.id;
     S.inbox.composerLine = null;
     closeLayer(activeDetailDialog());
@@ -2590,10 +4250,22 @@ const ACTIONS = {
   'ev-tab': el => {
     S.inbox.tab = el.dataset.id;
     S.inbox.composerLine = null;
-    renderInbox();
-    $(`#evtab-${CSS.escape(S.inbox.tab)}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    renderInbox(); // preserve() keeps #main and the clicked tab where they were
   },
+  'open-lightbox': el => openEvidenceLightbox(lightboxItemsFrom(el), Number(el.dataset.evIdx) || 0),
+  'lightbox-prev': () => lightboxStep(-1),
+  'lightbox-next': () => lightboxStep(1),
+  'lightbox-jump': el => {
+    const i = Number(el.dataset.evIdx);
+    if (!Number.isInteger(i) || i === S.lightbox.index || !S.lightbox.items[i]) return;
+    S.lightbox.index = i;
+    S.lightbox.zoom = false;
+    renderLightbox();
+    $(`#lightbox-dialog .lightbox-pill[data-ev-idx="${i}"]`)?.focus({ preventScroll: true });
+  },
+  'lightbox-zoom': () => lightboxToggleZoom(),
   'inbox-mode': el => {
+    if (el.dataset.id !== S.inbox.mode) stashInboxDrafts(true);
     S.inbox.mode = el.dataset.id;
     if (S.inbox.mode === 'ask' && S.inbox.id) void ensureAsk(S.inbox.id);
     renderInbox();
@@ -2724,17 +4396,20 @@ const ACTIONS = {
   },
   'kanban-group': el => {
     S.board.kanbanGroup = el.dataset.id === 'stage' ? 'stage' : 'status';
+    S.ws.prefs.kanbanGroup = S.board.kanbanGroup;
+    persistWorkspace(true);
     renderBoard();
   },
   'new-task': () => {
     S.board.composer = !S.board.composer;
     renderBoard();
     if (S.board.composer) $('#decompose-input')?.focus();
+    tellUnsent();
   },
   preset: el => {
     const input = $('#decompose-input');
     if (input) input.value = activePresets()[Number(el.dataset.id)] || '';
-    submitDecompose(input?.value || '');
+    submitDecompose(input?.value || '', { clearInput: true });
   },
   'select-sub': el => { S.layer.subId = el.dataset.id; renderOpenDetail(); },
   'sub-pause': el => mutateSub(el.dataset.id, s => { s.status = 'paused'; s.logTail.push(tr('toast.subPausedLog', { at: timeShort() })); }),
@@ -2774,8 +4449,85 @@ const ACTIONS = {
   },
 
   /* Advisors & #목표 Full Auto */
-  room: el => { S.chat.room = el.dataset.id; S.chat.dm = null; const r = roomById(el.dataset.id); if (r) r.unread = 0; renderRooms(); renderChat(); },
-  dm: el => { S.chat.dm = el.dataset.id; S.chat.advisorId = el.dataset.id; renderRooms(); renderChat(); },
+  room: el => { S.chat.room = el.dataset.id; S.chat.dm = null; const r = roomById(el.dataset.id); if (r) r.unread = 0; renderOpenDetail(); },
+  dm: el => { S.chat.dm = el.dataset.id; S.chat.advisorId = el.dataset.id; renderOpenDetail(); },
+  'open-adv-settings': () => { openLayerDialog('drawer', 'adv-settings'); if (!S.briefs.loading) void loadBriefs(); },
+  'open-adv-goals': () => {
+    if (!WINDOW_KIND && S.tab !== 'advisors') setTab('advisors');
+    openLayerDialog('drawer', 'adv-goals');
+  },
+  'open-adv-ask': () => { openLayerDialog('sheet', 'adv-ask'); $('#chat-input')?.focus(); },
+  'advb-reload': () => { S.briefs.error = ''; renderAdvisors(); void loadBriefs(); },
+  'advb-auto': async () => {
+    const d = briefData();
+    if (!d) return;
+    const on = !d.config.enabled;
+    if (await configBriefs({ enabled: on })) toast(tr(on ? 'advb.toastAutoOn' : 'advb.toastAutoOff'));
+  },
+  'advb-schedule': el => { if (BRIEF_SCHEDULES.includes(el.dataset.id)) void configBriefs({ schedule: el.dataset.id }); },
+  'advb-mode': el => void configBriefs({ advisorMode: el.dataset.id === 'custom' ? 'custom' : 'all' }),
+  'advb-pick': el => {
+    const d = briefData();
+    if (!d) return;
+    const known = new Set(S.ws.advisors.map(a => a.id));
+    const now = d.config.selectedAdvisors.filter(id => known.has(id));
+    const next = now.includes(el.dataset.id) ? now.filter(id => id !== el.dataset.id) : [...now, el.dataset.id];
+    if (!next.length) { toast(tr('advb.set.keepOne')); return; }
+    void configBriefs({ selectedAdvisors: next });
+  },
+  'advb-source': el => {
+    const d = briefData();
+    if (!d || !BRIEF_SOURCES.includes(el.dataset.id)) return;
+    void configBriefs({ sources: { [el.dataset.id]: !d.config.sources[el.dataset.id] } });
+  },
+  'advb-project': el => {
+    const d = briefData();
+    if (!d) return;
+    const paths = d.projects.map(p => p.path);
+    const on = d.config.enabledProjects.length ? paths.filter(p => d.config.enabledProjects.includes(p) || d.config.enabledProjects.includes(d.projects.find(x => x.path === p)?.name)) : paths;
+    const next = on.includes(el.dataset.id) ? on.filter(p => p !== el.dataset.id) : [...on, el.dataset.id];
+    // An empty list means "every project", so the last project cannot be turned off here.
+    if (!next.length) { toast(tr('advb.src.keepOne')); return; }
+    void configBriefs({ enabledProjects: next.length === paths.length ? [] : next });
+  },
+  'advb-scan': () => void runBriefScan(),
+  'advb-scan-stop': () => { S.briefs.scanAbort?.abort(); },
+  'advb-select': el => {
+    selectAdvice(el.dataset.id);
+    if (isNarrowDesk()) $('#advb-reader')?.focus();
+  },
+  'advb-roster': el => {
+    const first = adviceOrder().find(id => adviceById(id)?.advisorId === el.dataset.id);
+    if (!first) return;
+    selectAdvice(first);
+    if (isNarrowDesk()) $('#advb-reader')?.focus();
+    else $(`#panel-advisors .adv-row[data-id="${CSS.escape(first)}"]`)?.scrollIntoView({ block: 'nearest' });
+  },
+  'advb-back': () => {
+    S.briefs.pane = 'list';
+    renderAdvisors();
+    const row = $(`#panel-advisors .adv-row[data-id="${CSS.escape(S.briefs.selected)}"]`);
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: 'center' });
+  },
+  'advb-todo': el => void addAdviceToTodo(el.dataset.id),
+  'advb-resolve': el => void moveAdviceAside(el.dataset.id, 'resolve'),
+  'advb-snooze': el => void moveAdviceAside(el.dataset.id, 'snooze'),
+  'advb-unsnooze': el => void updateAdvice(el.dataset.id, 'unsnooze'),
+  'advb-reopen': el => { S.briefs.selected = el.dataset.id; void updateAdvice(el.dataset.id, 'reopen'); },
+  'advb-follow': el => {
+    const st = followState(el.dataset.id);
+    if (st.sending) return;
+    st.open = !st.open;
+    renderAdvisors();
+    if (st.open) document.getElementById(`advb-fu-in-${el.dataset.id}`)?.focus();
+  },
+  'advb-follow-stop': el => { followState(el.dataset.id).abort?.abort(); },
+  'advb-follow-retry': el => {
+    const st = followState(el.dataset.id);
+    if (st.lastQ && !st.sending) void sendAdviceFollow(el.dataset.id, st.lastQ);
+  },
+  'advb-evidence': el => void openAdviceEvidence(el.dataset.id, Number(el.dataset.opt)),
   'chat-stop': el => {
     const st = advisorChatState(el.dataset.id || currentThreadKey());
     if (st.abort) { st.abort.abort(); st.abort = null; }
@@ -2800,7 +4552,7 @@ const ACTIONS = {
       toast(err.message);
     }
   },
-  'full-auto-toggle': () => { S.ws.fullAutoMode = !S.ws.fullAutoMode; persistWorkspace(true); renderChat(); toast(S.ws.fullAutoMode ? tr('toast.fullAutoOn') : tr('toast.fullAutoOff')); },
+  'full-auto-toggle': () => { S.ws.fullAutoMode = !S.ws.fullAutoMode; persistWorkspace(true); renderAll(); toast(S.ws.fullAutoMode ? tr('toast.fullAutoOn') : tr('toast.fullAutoOff')); },
   'goal-step': el => stepAutoGoal(el.dataset.id, true),
   'goal-pause': el => {
     const g = goalById(el.dataset.id);
@@ -2814,7 +4566,10 @@ const ACTIONS = {
     handleGoalRevise(el.dataset.id, fb);
   },
   'goal-revise-inbox': el => {
-    const fb = $('#inbox-reply-input')?.value || '';
+    const input = $('#inbox-reply-input');
+    const fb = input?.value || '';
+    if (input) input.value = '';
+    if (S.inbox.id) S.carriedDrafts.replyById.delete(S.inbox.id);
     handleGoalRevise(el.dataset.id, fb);
   },
   'mention-pick': el => {
@@ -2866,15 +4621,124 @@ const ACTIONS = {
   },
 
   /* Automation & Skills */
-  'judge-toggle': () => { S.ws.judgeMode = S.ws.judgeMode === 'on' ? 'off' : 'on'; persistWorkspace(true); renderAutomation(); },
+  'dismiss-alert': el => {
+    const key = String(el.dataset.text || '').replace(/\r\n?/g, '\n').trim();
+    if (key) S.dismissedAlerts.add(key);
+    renderTopBanners();
+  },
+  'confirm-quit': () => {
+    closeLayer($('#quit-dialog'));
+    window.todoApp?.quit?.().catch(() => {});
+  },
+  'judge-toggle': async () => {
+    const live = findLiveJudgeItem(S.items);
+    if (live) {
+      const nextOn = !live.enabled;
+      const choice = nextOn ? live.onLabel : live.offLabel;
+      try {
+        await sendItemOp('reply', live.item, { text: choice });
+        S.ws.judgeMode = nextOn ? 'on' : 'off';
+        persistWorkspace(true);
+        toast(tr('toast.judgeCardSent', { choice }));
+      } catch (err) {
+        toast(err?.message || String(err));
+      }
+      return;
+    }
+    S.ws.judgeMode = S.ws.judgeMode === 'on' ? 'off' : 'on';
+    persistWorkspace(true);
+    renderAutomation();
+  },
   'auto-view': el => { S.autoView = el.dataset.id; renderAutomation(); },
+  'judge-filter': el => { S.judgeFilter = JUDGE_FILTERS.includes(el.dataset.id) ? el.dataset.id : 'all'; renderAutomation(); },
+  'judge-mode': async el => {
+    const live = findLiveJudgeItem(S.items);
+    const mode = el.dataset.id;
+    if (!live) {
+      if (!['on', 'shadow', 'off'].includes(mode) || S.ws.judgeMode === mode) return;
+      S.ws.judgeMode = mode;
+      persistWorkspace(true);
+      renderAutomation();
+      renderSettingsHost();
+      return;
+    }
+    const choice = live[`${mode}Label`];
+    if (!choice || live.mode === mode) return;
+    try {
+      await sendItemOp('reply', live.item, { text: choice });
+      if (mode !== 'shadow') { S.ws.judgeMode = mode; persistWorkspace(true); }
+      toast(tr('toast.judgeCardSent', { choice }));
+    } catch (err) {
+      toast(err?.message || String(err));
+    }
+  },
+  'judge-policy-switch': el => {
+    const key = el.dataset.id;
+    if (!JUDGE_POLICY_SWITCHES.includes(key)) return;
+    const base = normalizeJudgePolicy(S.judgeDraft || S.ws.judgePolicy);
+    S.judgeDraft = { ...base, [key]: !base[key] };
+    renderSettingsHost();
+  },
+  'judge-policy-apply': () => saveJudgePolicy(S.judgeDraft || S.ws.judgePolicy),
+  'judge-policy-revert': () => { S.judgeDraft = null; renderSettingsHost(); },
+  'judge-policy-quick': el => {
+    const key = el.dataset.id;
+    if (!JUDGE_POLICY_SWITCHES.includes(key)) return;
+    const saved = normalizeJudgePolicy(S.ws.judgePolicy);
+    const draft = S.judgeDraft ? { ...normalizeJudgePolicy(S.judgeDraft), [key]: !saved[key] } : null;
+    return saveJudgePolicy({ ...saved, [key]: !saved[key] }, { draft });
+  },
+  'judge-policy-tune': () => {
+    if (WINDOW_KIND === 'settings') { $('#set-judge')?.focus(); return; }
+    const dlg = $('#settings');
+    if (!dlg) return;
+    renderSettingsContent(dlg);
+    openLayer(dlg);
+    watchHost();
+    const head = dlg.querySelector('#set-judge');
+    head?.scrollIntoView({ block: 'start' });
+    head?.focus({ preventScroll: true });
+  },
+  'judge-open': () => {
+    S.autoView = 'judge';
+    renderAutomation();
+    $('#atab-judge')?.focus({ preventScroll: true });
+  },
+  'goto-judge': () => {
+    S.autoView = 'judge';
+    closeLayer(activeDetailDialog());
+    setTab('automation');
+    $('#atab-judge')?.focus({ preventScroll: true });
+  },
   'job-toggle': el => {
     const j = S.ws.schedules.find(x => x.id === el.dataset.id);
     if (j) { j.enabled = !j.enabled; persistWorkspace(true); renderAutomation(); }
   },
-  'job-run': el => {
+  'job-run': async el => {
     const j = S.ws.schedules.find(x => x.id === el.dataset.id);
-    if (j) { j.lastRequestedAt = timeShort(); persistWorkspace(true); renderAutomation(); toast(tr('toast.jobRequested', { name: schedDisplay(j).name })); }
+    if (!j || S.jobRuns.has(j.id)) return;
+    j.lastRequestedAt = timeShort();
+    persistWorkspace(true);
+    const name = schedDisplay(j).name;
+    const feedJob = normalizeFeedJobs(S.feed)[j.id] || null;
+    const liveJudge = findLiveJudgeItem(S.items);
+    if (!liveJudge || !isJobRunnable(j.id, feedJob)) {
+      renderAutomation();
+      toast(tr('toast.jobRequested', { name }));
+      return;
+    }
+    S.jobRuns.add(j.id);
+    renderAutomation();
+    try {
+      await sendItemOp('reply', liveJudge.item, { text: formatRunJobCommand(j.id) });
+      // Only promise a start time when the factory feed reports this job, i.e. it understands run-job.
+      toast(tr(feedJob ? 'toast.jobSent' : 'toast.jobSentUnconfirmed', { name }));
+    } catch (err) {
+      toast(tr('toast.jobSendFail', { name, err: err?.message || String(err) }));
+    } finally {
+      S.jobRuns.delete(j.id);
+      renderAutomation();
+    }
   },
   'skill-view': el => { S.skills.view = el.dataset.id; renderSkills(); },
   'common-toggle': el => {
@@ -2969,6 +4833,7 @@ async function sendChat(raw, explicitKey = '') {
 
   const abort = new AbortController();
   st.sending = true;
+  tellUnsent();
   st.abort = abort;
   st.error = '';
   st.lastQuestion = text;
@@ -3036,6 +4901,7 @@ async function sendChat(raw, explicitKey = '') {
     st.activeSpeaker = null;
     if (partialSaved) void ensureAdvisorChat(key, true);
     if (S.tab === 'advisors' && currentThreadKey() === key) renderChat();
+    tellUnsent();
   }
 }
 
@@ -3051,10 +4917,20 @@ document.addEventListener('click', e => {
   }
   if (el.getAttribute('aria-disabled') === 'true') return;
   const fn = ACTIONS[el.dataset.action];
-  if (fn) { e.preventDefault(); fn(el, e); }
+  if (!fn) return;
+  e.preventDefault();
+  clickAnchor = el.matches(ANCHOR_SEL) ? { el, top: el.getBoundingClientRect().top } : null;
+  try { fn(el, e); } finally { clickAnchor = null; }
 });
 
 document.addEventListener('keydown', e => {
+  // While the evidence lightbox is open it owns the arrow and zoom keys; Escape closes only it (dialog cancel).
+  const lb = $('#lightbox-dialog');
+  if (lb?.open && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); lightboxStep(e.key === 'ArrowLeft' ? -1 : 1); return; }
+    if (['z', 'Z', '+', '=', '0'].includes(e.key)) { e.preventDefault(); lightboxToggleZoom(); return; }
+    if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter' && e.key !== ' ') return;
+  }
   // 'T' opens active ticket popup; 'X' triggers rendered exec/terminal button outside inputs & obscuring modals
   if ((e.key === 't' || e.key === 'T' || e.key === 'x' || e.key === 'X') && !e.metaKey && !e.ctrlKey && !e.altKey) {
     const tag = document.activeElement?.tagName;
@@ -3075,6 +4951,23 @@ document.addEventListener('keydown', e => {
         const termBtn = $('[data-testid="btn-open-terminal"]', scope);
         if (termBtn) { e.preventDefault(); ACTIONS['open-terminal'](termBtn); return; }
       }
+    }
+  }
+  // Arrow keys move between advice rows only while focus is inside the advice list; elsewhere they scroll.
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+    const row = e.target.closest?.('#panel-advisors .adv-list .adv-row');
+    if (row) {
+      const rows = $$('#panel-advisors .adv-list .adv-row');
+      const next = rows[rows.indexOf(row) + (e.key === 'ArrowDown' ? 1 : -1)];
+      e.preventDefault();
+      if (next) {
+        const id = next.dataset.id;
+        selectAdvice(id, { openPane: false });
+        const live = $(`#panel-advisors .adv-row[data-id="${CSS.escape(id)}"]`);
+        live?.focus({ preventScroll: true });
+        live?.scrollIntoView({ block: 'nearest' });
+      }
+      return;
     }
   }
   if (e.key === 'Enter') {
@@ -3108,7 +5001,7 @@ document.addEventListener('submit', async e => {
   if (!form) return;
   e.preventDefault();
   switch (form.dataset.form) {
-    case 'decompose': await submitDecompose($('#decompose-input')?.value); break;
+    case 'decompose': await submitDecompose($('#decompose-input')?.value, { clearInput: true }); break;
     case 'auto-goal': {
       const data = Object.fromEntries(new FormData(form));
       await startAutoGoal(data.title, data.criteria);
@@ -3122,7 +5015,12 @@ document.addEventListener('submit', async e => {
       if (!text || !it) return;
       try {
         await sendItemOp('reply', it, { text });
-        input.value = '';
+        S.carriedDrafts.replyById.delete(it.id);
+        if (S.inbox.id === it.id) {
+          const live = $('#inbox-reply-input');
+          if (live && live.value.trim() === text) live.value = '';
+        }
+        tellUnsent();
         toast(tr('toast.replied'));
       } catch (err) { toast(err.message); }
       break;
@@ -3181,6 +5079,12 @@ document.addEventListener('submit', async e => {
       break;
     }
     case 'chat': sendChat($('#chat-input')?.value); break;
+    case 'adv-follow': {
+      const id = form.dataset.id;
+      const input = document.getElementById(`advb-fu-in-${id}`);
+      await sendAdviceFollow(id, input?.value);
+      break;
+    }
     case 'advisor-new': {
       const d = Object.fromEntries(new FormData(form));
       const id = String(d.id || '').trim().toLowerCase();
@@ -3217,13 +5121,25 @@ document.addEventListener('submit', async e => {
 });
 
 document.addEventListener('input', e => {
+  if (e.target.dataset?.judgeConf) { updateJudgeConfLive(e.target); return; }
   S.lastTypingAt = Date.now();
   if (e.target.id === 'chat-input') updateMentionUi(e.target);
+  if (e.target.dataset?.followDraft) followState(e.target.dataset.followDraft).draft = e.target.value;
   if (e.target.id === 'decompose-input') { const err = $('#decompose-error'); if (err) err.hidden = true; }
+  tellUnsent();
 });
 
 document.addEventListener('change', e => {
   const t = e.target;
+  if (t.dataset.change === 'adv-ask-target') {
+    const [kind, ...rest] = t.value.split(':');
+    const id = rest.join(':');
+    if (kind === 'dm' && advisorById(id)) { S.chat.dm = id; S.chat.advisorId = id; }
+    else if (kind === 'room' && roomById(id)) { S.chat.dm = null; S.chat.room = id; const r = roomById(id); r.unread = 0; }
+    renderChat();
+    updateMentionUi($('#chat-input') || t);
+    return;
+  }
   if (t.dataset.change === 'chat-engine') {
     const st = advisorChatState(t.dataset.thread || currentThreadKey());
     st.engineOverride = t.value || '';
@@ -3262,6 +5178,15 @@ for (const dlg of $$('dialog')) {
   dlg.addEventListener('cancel', e => { e.preventDefault(); closeLayer(dlg); });
 }
 
+// Korean IME: a panel repaint during composition would split the syllable, so repaints wait for compositionend.
+document.addEventListener('compositionstart', () => { S.briefs.composing = true; });
+document.addEventListener('compositionend', () => {
+  S.briefs.composing = false;
+  if (!S.briefs.deferred) return;
+  S.briefs.deferred = false;
+  if (S.tab === 'advisors') renderAdvisors();
+});
+
 if (CHANNEL) {
   CHANNEL.addEventListener('message', e => {
     if (e.data?.type === 'workspace-updated') void loadWorkspace(true);
@@ -3269,10 +5194,233 @@ if (CHANNEL) {
 }
 
 /* ───────────── Tauri Desktop Shell Hooks (carry / busy / askQuit / sendHeld) ───────────── */
+let toldUnsent = null;
+function pruneCarriedInboxDrafts() {
+  for (const map of [S.carriedDrafts.replyById, S.carriedDrafts.askById]) {
+    for (const id of map.keys()) {
+      if (!S.items.some(it => it.id === id && needsHuman(it))) map.delete(id);
+    }
+  }
+}
+
+function reconcileInboxSelection() {
+  pruneCarriedInboxDrafts();
+  const pending = decisionItems();
+  const held = heldDecisionItems();
+  const prevInboxId = S.inbox.id;
+  if (!S.inbox.id || (!pending.some(d => d.id === S.inbox.id) && !held.some(d => d.id === S.inbox.id))) {
+    S.inbox.id = pending[0]?.id || held[0]?.id || '';
+  }
+  if (prevInboxId && S.inbox.id !== prevInboxId) {
+    if ($('#inbox-reply-input')) $('#inbox-reply-input').value = '';
+    if ($('#inbox-ask-input')) $('#inbox-ask-input').value = '';
+  }
+}
+
+function hasCarriedDrafts() {
+  const c = S.carriedDrafts;
+  return Boolean(c.replyById.size || c.askById.size || c.add.trim() || c.chat.trim() || c.proto.trim());
+}
+
+function isWorkspaceBusy() {
+  if (S.pendingCarry || hasCarriedDrafts()) return true;
+  const reply = $('#inbox-reply-input')?.value?.trim();
+  const askInput = $('#inbox-ask-input')?.value?.trim();
+  const chatInput = $('#chat-input')?.value?.trim();
+  const addInput = S.board.composer ? $('#decompose-input')?.value?.trim() : '';
+  const protoInput = prototypeView?.getUnsentText?.();
+  const briefBusy = S.briefs.scanning || S.carriedDrafts.followById.size > 0 || [...S.briefs.follow.values()].some(st => st.sending || st.draft.trim());
+  const streaming = [...S.advisorChats.values()].some(c => c.sending) || briefBusy
+    || [...S.asks.values()].some(a => a.streaming)
+    || Boolean(prototypeView?.isBusy?.());
+  return Boolean(reply || askInput || chatInput || addInput || protoInput || streaming);
+}
+
+function tellUnsent() {
+  const now = isWorkspaceBusy();
+  S.unsent = now;
+  if (!window.todoApp?.unsent || toldUnsent === now) return;
+  toldUnsent = now;
+  window.todoApp.unsent(now).catch(() => { toldUnsent = null; });
+}
+
+function carryWorkspace() {
+  if (S.pendingCarry) return { ...S.pendingCarry, idle: 1e9 };
+  const replyMap = new Map(S.carriedDrafts.replyById);
+  const askMap = new Map(S.carriedDrafts.askById);
+  const reply = $('#inbox-reply-input')?.value || '';
+  if (S.inbox.id && reply.trim()) replyMap.set(S.inbox.id, reply);
+  const askText = $('#inbox-ask-input')?.value || '';
+  if (S.inbox.id && askText.trim()) askMap.set(S.inbox.id, askText);
+  const drafts = [
+    ...[...replyMap].map(([id, text]) => [id, { reply: text }]),
+    ...[...askMap].map(([id, text]) => [`ask:${id}`, { reply: text }]),
+  ];
+  // Follow-up questions to an advice ride in list.drafts too: the desktop shell keeps only typed words found there.
+  const follows = new Map(S.carriedDrafts.followById);
+  for (const [id, st] of S.briefs.follow) {
+    if (st.draft.trim()) follows.set(id, { draft: st.draft, open: Boolean(st.open) });
+  }
+  for (const [id, f] of follows) drafts.push([`follow:${id}`, { reply: f.draft, open: f.open }]);
+  const proto = prototypeView?.getUnsentText?.() || S.carriedDrafts.proto || '';
+  if (proto.trim()) drafts.push(['proto', { reply: proto }]);
+  const add = (S.board.composer ? $('#decompose-input')?.value : '') || S.carriedDrafts.add || '';
+  const chat = $('#chat-input')?.value || S.carriedDrafts.chat || '';
+  return {
+    idle: S.lastTypingAt ? Math.min(Date.now() - S.lastTypingAt, 1e9) : 1e9,
+    list: { drafts, add },
+    board: { drafts: [], note: chat },
+    memos: {},
+  };
+}
+
+function stashInboxDrafts(clearDom = false) {
+  if (!S.inbox.id) return;
+  const replyEl = $('#inbox-reply-input');
+  if (replyEl) {
+    if (replyEl.value.trim()) S.carriedDrafts.replyById.set(S.inbox.id, replyEl.value);
+    else S.carriedDrafts.replyById.delete(S.inbox.id);
+    if (clearDom) replyEl.value = '';
+  }
+  const askEl = $('#inbox-ask-input');
+  if (askEl) {
+    if (askEl.value.trim()) S.carriedDrafts.askById.set(S.inbox.id, askEl.value);
+    else S.carriedDrafts.askById.delete(S.inbox.id);
+    if (clearDom) askEl.value = '';
+  }
+}
+
+function applyCarriedToDom() {
+  const c = S.carriedDrafts;
+  if (S.inbox.id && c.replyById.has(S.inbox.id) && $('#inbox-reply-input')) {
+    if (!$('#inbox-reply-input').value) $('#inbox-reply-input').value = c.replyById.get(S.inbox.id);
+    c.replyById.delete(S.inbox.id);
+  }
+  if (S.inbox.id && c.askById.has(S.inbox.id) && $('#inbox-ask-input')) {
+    if (!$('#inbox-ask-input').value) $('#inbox-ask-input').value = c.askById.get(S.inbox.id);
+    c.askById.delete(S.inbox.id);
+  }
+  if (c.add && $('#decompose-input')) {
+    S.board.composer = true;
+    const composer = $('#composer');
+    if (composer) composer.hidden = false;
+    if (!$('#decompose-input').value) $('#decompose-input').value = c.add;
+    c.add = '';
+  }
+  if (c.chat && $('#chat-input')) {
+    if (!$('#chat-input').value) $('#chat-input').value = c.chat;
+    c.chat = '';
+  }
+  if (c.proto && prototypeView?.restoreUnsentText) {
+    if (!prototypeView.getUnsentText?.()) prototypeView.restoreUnsentText(c.proto);
+    c.proto = '';
+  }
+}
+
+function restoreCarry() {
+  if (!S.pendingCarry) return;
+  const held = S.pendingCarry;
+  S.pendingCarry = null;
+  const c = S.carriedDrafts;
+  let focusInbox = null;
+  const drafts = Array.isArray(held.list?.drafts) ? held.list.drafts : [];
+  for (const [id, draft] of drafts) {
+    const text = typeof draft?.reply === 'string' ? draft.reply : '';
+    if (!text.trim()) continue;
+    if (id === 'proto') {
+      c.proto = text;
+    } else if (typeof id === 'string' && id.startsWith('follow:')) {
+      c.followById.set(id.slice(7), { draft: text, open: draft?.open !== false });
+    } else if (typeof id === 'string' && id.startsWith('ask:')) {
+      const target = id.slice(4);
+      if (S.items.some(it => it.id === target && needsHuman(it))) {
+        c.askById.set(target, text);
+        focusInbox ||= { id: target, mode: 'ask' };
+      }
+    } else if (typeof id === 'string' && S.items.some(it => it.id === id && needsHuman(it))) {
+      c.replyById.set(id, text);
+      focusInbox ||= { id, mode: 'reply' };
+    }
+  }
+  if (typeof held.list?.add === 'string' && held.list.add.trim()) {
+    c.add = held.list.add;
+    S.board.composer = true;
+  }
+  if (typeof held.board?.note === 'string' && held.board.note.trim()) c.chat = held.board.note;
+  // Navigate to the carried draft's surface so the restored input is visible immediately.
+  if (focusInbox) {
+    S.inbox.id = focusInbox.id;
+    S.inbox.mode = focusInbox.mode;
+    setTab('inbox');
+  } else if (c.chat) {
+    // Direct questions live in the "Ask directly" sheet, so the carried chat draft reopens it.
+    setTab('advisors');
+    openLayerDialog('sheet', 'adv-ask');
+    applyCarriedToDom();
+  } else if (c.add) {
+    S.board.composer = true;
+    setTab('board');
+  } else if (c.proto) {
+    setTab('prototypes');
+  } else {
+    applyCarriedToDom();
+  }
+  // With no other draft to show, the page opens on the first carried follow-up question.
+  c.followFocus = c.followById.size > 0 && !focusInbox && !c.chat && !c.add && !c.proto;
+  applyCarriedFollows();
+  tellUnsent();
+}
+
+// Carried follow-up drafts go back to their advice once the briefs are loaded; the first one is shown.
+function applyCarriedFollows() {
+  const carried = S.carriedDrafts.followById;
+  if (WINDOW_KIND || !carried.size || !S.briefs.data) return;
+  let first = '';
+  for (const [id, f] of carried) {
+    if (!adviceById(id)) continue;
+    const st = followState(id);
+    if (!st.draft.trim()) st.draft = f.draft;
+    st.open = st.open || f.open;
+    first ||= id;
+    carried.delete(id);
+  }
+  // Advice that no longer exists has nothing to hold the draft.
+  carried.clear();
+  if (!first) return;
+  if (S.carriedDrafts.followFocus) {
+    S.carriedDrafts.followFocus = false;
+    S.briefs.selected = first;
+    S.briefs.pane = 'reader';
+    setTab('advisors');
+  }
+  renderBriefViews();
+}
+
+function askQuitWorkspace() {
+  const dlg = $('#quit-dialog');
+  if (!dlg) return false;
+  if (dlg.open) return true;
+  dlg.innerHTML = `
+    <header class="drawer-head">
+      <h2 id="quit-title">${h(tr('quit.title'))}</h2>
+      <button type="button" class="icon-btn drawer-close" data-action="close-layer" aria-label="${h(tr('close'))}">${icon('x', 20)}</button>
+    </header>
+    <div class="drawer-body">
+      <p>${h(tr('quit.body'))}</p>
+      <div class="actions">
+        <button type="button" class="btn btn-primary" data-action="confirm-quit">${h(tr('quit.confirm'))}</button>
+        <button type="button" class="btn" data-action="close-layer">${h(tr('quit.stay'))}</button>
+      </div>
+    </div>`;
+  openLayer(dlg);
+  dlg.querySelector('[data-action="close-layer"]')?.focus();
+  return true;
+}
+
 globalThis.todoPage = {
-  carry: () => ({ idle: Date.now() - S.lastTypingAt, list: {}, board: {}, memos: {} }),
-  busy: () => Boolean($('#inbox-reply-input')?.value?.trim() || $('#chat-input')?.value?.trim() || [...S.advisorChats.values()].some(c => c.sending)),
-  askQuit: () => false,
+  carry: carryWorkspace,
+  busy: isWorkspaceBusy,
+  askQuit: askQuitWorkspace,
   sendHeld: () => {},
 };
 
@@ -3283,6 +5431,16 @@ setInterval(() => {
   if (active) void stepAutoGoal(active.id, false);
 }, 6000);
 
+/* ───────────── Advisor brief refresh ─────────────
+   A scheduled tick runs in a detached process, so while a check is due or running the page re-reads the briefs
+   once a minute until the server reports the new scan. */
+setInterval(() => {
+  if (WINDOW_KIND || document.visibilityState !== 'visible' || !S.briefs.loaded || S.briefs.scanning) return;
+  const d = briefData();
+  const due = d?.config.enabled && d.nextRunAt && Date.parse(d.nextRunAt) <= Date.now();
+  if (d?.busy || due) void loadBriefs();
+}, BRIEF_POLL_MS);
+
 /* ───────────── Bootstrap ───────────── */
 async function boot() {
   if (window.todoApp?.state) {
@@ -3291,15 +5449,24 @@ async function boot() {
       if (st) {
         S.appState = { ...S.appState, ...st };
         if (st.size) root.style.fontSize = `${st.size}%`;
+        if (st.carried) {
+          S.pendingCarry = st.carried;
+          tellUnsent();
+        }
       }
     } catch { /* ignore */ }
   }
   await loadWorkspace(true);
+  hostFetchedAt = Date.now();
+  if (WINDOW_KIND === 'settings') watchHost();
   connectEvents();
+  if (!WINDOW_KIND) void loadBriefs();
   try {
     const initial = await api('/api/items');
     applyPayload(initial);
   } catch { /* EventSource will populate */ }
+  tellUnsent();
+  setInterval(tellUnsent, 1000);
 }
 
 void boot();
