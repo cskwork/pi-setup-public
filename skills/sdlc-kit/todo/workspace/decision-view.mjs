@@ -278,6 +278,22 @@ export function parseWaitingText(rawWaiting, lang = 'ko') {
     s = s.slice(decMatch[0].length).trim();
   }
 
+  // A previous answer the factory could not use comes first in the factory text
+  // (`받은 답 'X'은(는) 공장이 할 수 없어요 [reason] — 할 일: ...`). Lead with the task, then explain the answer.
+  const refusedMatch = s.match(/^받은 답 '([^']*)'은\(는\) 공장이 할 수 없어요 \[([^\]]*)\]\s*—\s*/);
+  const unchangedMatch = refusedMatch ? null : s.match(/^받은 답 '([^']*)'\(으\)로는 바뀐 것이 없어요\s*—\s*/);
+  const answerMatch = refusedMatch || unchangedMatch;
+  if (answerMatch) {
+    s = s.slice(answerMatch[0].length).trim();
+    // The factory clips the quoted answer to 20 characters, so mark the cut.
+    const answer = [...answerMatch[1]].length >= 20 ? `${answerMatch[1]}…` : answerMatch[1];
+    const reason = refusedMatch ? refusedMatch[2].replace(/\s*\((?:RUNBOOK|§)[^)]*\)\s*$/, '').trim().replace(/[.。]+$/, '') : '';
+    const because = reason ? `: ${reason}` : '';
+    hints.push(refusedMatch
+      ? (en ? `Your previous answer '${answer}' could not be used${because}.` : `이전 답 '${answer}'은(는) 공장이 처리하지 못했어요${because}.`)
+      : (en ? `Your previous answer '${answer}' changed nothing.` : `이전 답 '${answer}'(으)로는 바뀐 것이 없어요.`));
+  }
+
   // Strip action-category prefixes
   if (/^병행\s*할\s*일\s*:\s*/.test(s)) {
     parallel = true;
@@ -453,14 +469,30 @@ export function isFactoryFixItem(item) {
   return FACTORY_FIX_TAG_RX.test(String(item?.title || '').trim()) || /^공장 수정 필요\s*[—–:-]/.test(String(item?.waiting || '').trim());
 }
 
+/** Detect internal machine log notes (`[2026-... tt=...]`, `todo:hash:hash`) that should never be shown as user prompts. */
+export function isRawLogText(text) {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  return /^(?:\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})/.test(s)
+    || /\btt=[0-9a-f]{6,}\b/i.test(s)
+    || /\btodo:[0-9a-f]{4,}:/i.test(s);
+}
+
 /** Extract concise plain-language context facts (never using `item.suggest`). */
-export function extractContextFacts(item, art, lang = 'ko') {
+export function extractContextFacts(item, art, lang = 'ko', headline = '') {
   const en = lang === 'en';
   const facts = [];
   const glance = art?.markdown ? glanceOf(art.markdown) : null;
   const fields = glance?.fields || {};
   const seen = new Set();
   const isFactoryFix = isFactoryFixItem(item);
+  const normPlain = s => String(s || '')
+    .replace(/^(?:요청|request)\s*:\s*/i, '')
+    .replace(/^[A-Z][A-Z0-9]{1,9}-\d+\s*[·—–:-]?\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const headlineNorm = normPlain(headline);
 
   // Factory-fix facts are humanized for the card body; the exact original rides along as `raw` for Developer details.
   const pushFact = (label, raw) => {
@@ -483,7 +515,11 @@ export function extractContextFacts(item, art, lang = 'ko') {
   }
   if (background) pushFact(en ? 'Current state' : '지금 상황', background);
   if (fields['what changes']) pushFact(en ? 'What changes' : '바뀌는 것', fields['what changes']);
-  if (fields.why && fields.why !== fields['what changes']) pushFact(en ? 'Why now' : '필요한 이유', fields.why);
+  const whyClean = fields.why ? normPlain(stripFieldPrefix(fields.why)) : '';
+  const whyRepeatsHeadline = Boolean(headlineNorm && whyClean && (whyClean === headlineNorm || whyClean.endsWith(headlineNorm)));
+  if (fields.why && fields.why !== fields['what changes'] && !whyRepeatsHeadline) {
+    pushFact(en ? 'Why now' : '필요한 이유', fields.why);
+  }
   if (fields.uncertain) pushFact(en ? 'Least certain' : '불확실한 점', fields.uncertain);
 
   // Fallback when no brief is attached: extract readable summary from item.notes (stripping hashes/paths)
@@ -550,6 +586,8 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
   const headline = titleInfo.text || (en ? 'Decision needed' : '확인이 필요해요');
 
   // Ask line = what the user needs to do right now (clean, jargon-free)
+  const waitCoreIsRawLog = isRawLogText(waitInfo.core);
+  const safeWaitCore = waitCoreIsRawLog ? '' : waitInfo.core;
   let askText = '';
   let askHint = waitInfo.hint || briefCall?.hint || '';
   if (kind === 'prototype') {
@@ -572,7 +610,7 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
               : `아래 초안을 확인하고 ${cleanRecipient} 님께 대신 보낼지 정해 주세요.`))
         : (en ? 'Review the draft message below and decide whether to send it.' : '아래 메시지 초안을 확인하고 대신 보낼지 정해 주세요.');
     } else {
-      askText = waitInfo.core || briefCall?.core || (en ? 'Decide whether to send the prepared message.' : '준비된 메시지를 대신 보낼지 정해 주세요.');
+      askText = safeWaitCore || briefCall?.core || (en ? 'Decide whether to send the prepared message.' : '준비된 메시지를 대신 보낼지 정해 주세요.');
     }
     askHint = en ? 'Nothing is sent until you approve.' : '승인하기 전까지는 아무 메시지도 보내지 않아요.';
   } else if (kind === 'command') {
@@ -580,7 +618,7 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
     const fallbackAsk = isTerminalCommand
       ? (en ? 'Run the terminal command below to unblock this task.' : '아래 터미널 명령을 실행해 작업을 이어가 주세요.')
       : (en ? 'Run the command below to unblock this task.' : '아래 명령을 실행해 작업을 이어가 주세요.');
-    askText = waitInfo.core || briefCall?.core || why || fallbackAsk;
+    askText = safeWaitCore || briefCall?.core || why || fallbackAsk;
     if (!askHint) {
       if (item?.suggest) {
         askHint = isTerminalCommand
@@ -593,11 +631,18 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
       }
     }
   } else if (kind === 'delegate') {
-    askText = briefCall?.core || waitInfo.core || (en ? 'Hand this repeated automation error to the fix agent or hold it?' : '반복된 자동화 오류를 수정 에이전트에게 맡길까요, 보류할까요?');
+    askText = briefCall?.core || safeWaitCore || (en ? 'Hand this repeated automation error to the fix agent or hold it?' : '반복된 자동화 오류를 수정 에이전트에게 맡길까요, 보류할까요?');
   } else if (kind === 'blocked') {
-    askText = item?.error || waitInfo.core || briefCall?.core || item?.sdlc?.action || '';
+    askText = item?.error || safeWaitCore || briefCall?.core || item?.sdlc?.action || '';
   } else {
-    askText = waitInfo.core || briefCall?.core || item?.error || item?.sdlc?.action || '';
+    askText = safeWaitCore || briefCall?.core || item?.error || item?.sdlc?.action || '';
+  }
+  if (isManualChecklist && kind === 'action') {
+    // The two buttons alone do not say what happens next, or where to put a value the task asks for.
+    const doneHint = en
+      ? "After you finish it yourself, press 'I did it' and automation checks it on the next run. If the task asks for a value such as a name or link, type it in 'Reply directly' below instead. 'Not yet' keeps the card and asks again later."
+      : "직접 마치신 뒤 [직접 했어요]를 누르면 공장이 다음 실행에서 확인해요. 이름·링크처럼 알려 줄 값을 묻는 일이면 아래 '직접 답변' 칸에 적어 보내 주세요. [아직 못 했어요]는 카드를 그대로 두고 나중에 다시 물어요.";
+    askHint = [askHint, doneHint].filter(Boolean).join(' ');
   }
 
   // Keep full callout text for Task Detail before deduplicating identical headline/ask in Decisions
@@ -608,7 +653,7 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
   const manualMessage = kind !== 'message' ? detectManualMessageTask(calloutText || item?.waiting || '', lang) : null;
 
   // Context facts (exclude any fact identical to headline or askText)
-  const allFacts = extractContextFacts(item, art, lang);
+  const allFacts = extractContextFacts(item, art, lang, headline);
   const contextFacts = allFacts.filter(f => {
     const nf = norm(f.text);
     return nf !== norm(headline) && nf !== norm(askText);
@@ -617,6 +662,7 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
   // Exact technical originals of anything humanized above, so engineers lose nothing in Developer details.
   const devDetails = [];
   if (titleInfo.wasHumanized) devDetails.push({ label: en ? 'Original title' : '원래 제목', text: titleInfo.rawHeadline });
+  if (waitCoreIsRawLog) devDetails.push({ label: en ? 'Raw queue note' : '원본 대기 기록', text: waitInfo.core });
   for (const f of allFacts) {
     if (f.raw && !devDetails.some(d => d.text === f.raw)) devDetails.push({ label: en ? `Original ${f.label.toLowerCase()}` : `원문 ${f.label}`, text: f.raw });
   }
@@ -654,6 +700,8 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
   const choiceButtons = choices.map((opt, idx) => {
     let display = opt;
     if (kind === 'message' && opt === '승인') display = en ? 'Approve & send via agent' : '이대로 에이전트가 보내기';
+    if (isManualChecklist && opt === '했어요') display = en ? 'I did it' : '직접 했어요';
+    if (isManualChecklist && opt === '아직이에요') display = en ? 'Not yet' : '아직 못 했어요';
     const isPrimary = explicitPickIdx === idx;
     return { value: opt, label: display, isPrimary };
   });
@@ -664,9 +712,60 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
     ? (en ? `Send "${suggestText}"` : `'${suggestText}' 보내기`)
     : '';
 
+  // Card layout variant: env-action cards stay action-first and fold background context below.
+  const isEnvCard = waitInfo.envWait || (kind === 'command' && isTerminalCommand);
+  const cardVariant = isEnvCard
+    ? 'env'
+    : (kind === 'prototype' || kind === 'gate' || kind === 'message' || kind === 'choice' || kind === 'delegate')
+      ? 'decision'
+      : (kind === 'action' || kind === 'command' || kind === 'blocked')
+        ? 'manual'
+        : 'reply';
+  const compactContext = cardVariant === 'env';
+
+  // Specific display label for env-action confirm buttons (still sends `suggestText` verbatim via `data-opt`).
+  let actionButtonLabel = suggestButtonLabel;
+  if (suggestText === '조치했어요' && cardVariant === 'env') {
+    const envBlob = `${askText} ${item?.waiting || ''} ${item?.exec?.why || ''} ${item?.run || ''}`;
+    const vpnMatch = envBlob.match(/VPN[^\n]{0,30}\b(audit|dev|stg|prod)\b/i)
+      || envBlob.match(/\b(audit|dev|stg|prod)\.command\b/i)
+      || envBlob.match(/VPN을\s+(심사계|개발계|audit|dev)/i);
+    if (vpnMatch) {
+      const prof = vpnMatch[1].toLowerCase();
+      const vpnLabels = en
+        ? { audit: 'Audit VPN connected', dev: 'Dev VPN connected', stg: 'Staging VPN connected', prod: 'Prod VPN connected', '심사계': 'Audit VPN connected', '개발계': 'Dev VPN connected' }
+        : { audit: '심사계(audit) VPN 연결했어요', dev: '개발계(dev) VPN 연결했어요', stg: '스테이징(stg) VPN 연결했어요', prod: '운영(prod) VPN 연결했어요', '심사계': '심사계 VPN 연결했어요', '개발계': '개발계 VPN 연결했어요' };
+      actionButtonLabel = vpnLabels[prof] || (en ? 'VPN connected' : 'VPN 연결했어요');
+    } else {
+      actionButtonLabel = en ? 'Environment ready — continue' : '환경 조치 완료했어요';
+    }
+  }
+
+  // Compact 5-stage progress strip from item.sdlc.phase or brief At-a-glance Phase
+  const rawPhase = String(item?.sdlc?.phase || fields.phase || '').trim().toLowerCase();
+  const stageOrder = [
+    ['intent', en ? 'Intent' : '의도'],
+    ['plan', en ? 'Plan' : '계획'],
+    ['build', en ? 'Build' : '구현'],
+    ['evidence', en ? 'Evidence' : '검증'],
+    ['deliver', en ? 'Deliver' : '전달'],
+  ];
+  const stageIdx = rawPhase === 'done' ? stageOrder.length : stageOrder.findIndex(([id]) => id === rawPhase);
+  const stageProgress = stageIdx >= 0 ? {
+    phase: rawPhase,
+    steps: stageOrder.map(([id, label], idx) => ({
+      id,
+      label,
+      state: idx < stageIdx ? 'done' : idx === stageIdx ? 'current' : 'todo',
+    })),
+  } : null;
+
   return {
     kind,
     kindLabel: kindLabels[kind] || kindLabels.reply,
+    cardVariant,
+    compactContext,
+    stageProgress,
     modeTag: waitInfo.modeTag || titleInfo.originTag,
     decisionCode: waitInfo.decisionCode || titleInfo.decisionCode,
     listTitle: titleInfo.text,
@@ -686,6 +785,7 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
     choiceButtons,
     suggestText,
     suggestButtonLabel,
+    actionButtonLabel,
     rawWaiting: String(item?.waiting || '').trim(),
   };
 }
@@ -1029,6 +1129,648 @@ export function formatRunJobCommand(jobId) {
   if (!JOB_ID.test(id)) throw new Error(`invalid job id: ${jobId}`);
   return `run-job ${id}`;
 }
+
+/* ───────────── Scheduled jobs observability (Automation → Scheduled jobs: today's timeline & status board) ─────────────
+   Every value comes from live inputs (feed.jobs, feed.runs, feed.health, feed.status, feed.discoveries, quotas, the
+   advisor-brief state). Nothing is invented: a slot is "missed" only when its grace window passed with no real run. */
+const FEED_FRESH_SEC = 900;
+const SLOT_GRACE_MIN = 15;
+const SLOT_EARLY_MIN = 10;
+const MARKS_DENSE = 48;
+const MARK_CLUSTER_MIN = 8;
+const RECENT_RUNS_MAX = 12;
+const EXTRA_DEDUP_MS = 5 * 60000;
+export const JOB_FILTERS = ['all', 'running', 'issue', 'ok', 'idle', 'unwired', 'manual'];
+
+/** True when a job status falls in one status-filter bucket (`issue` = fail + missed). */
+export function jobMatchesFilter(status, filter) {
+  if (filter === 'all' || !JOB_FILTERS.includes(filter)) return true;
+  if (filter === 'issue') return status === 'fail' || status === 'missed';
+  return status === filter;
+}
+
+/** Feed age: `missing` without a feed, `fresh` up to 15 minutes old, otherwise (or with no usable stamp) `stale`. */
+export function assessFeedFreshness(feed, nowMs = Date.now()) {
+  if (!isObj(feed)) return { state: 'missing', generatedAt: '', ageSec: null };
+  const generatedAt = str(feed.generatedAt, 64) || str(feed.updatedAt, 64);
+  const ts = Date.parse(generatedAt);
+  if (!Number.isFinite(ts)) return { state: 'stale', generatedAt, ageSec: null };
+  const ageSec = Math.max(0, Math.round((Number(nowMs) - ts) / 1000));
+  return { state: ageSec <= FEED_FRESH_SEC ? 'fresh' : 'stale', generatedAt, ageSec };
+}
+
+const JOB_TEXT = {
+  ko: {
+    completed: '작업 완료', interrupted: '실행 중 중단됨',
+    result: { 'judge-rejected': '판정 반려', filed: '티켓 등록', none: '찾은 후보 없음', 'no-candidates': '후보 없음', 'pending-approval': '승인 대기', duplicate: '중복 후보', skipped: '건너뜀', error: '오류', ok: '정상' },
+    mode: { shadow: '기록만 모드', live: '실제 등록 모드', on: '실제 등록 모드', 'dry-run': '시험 실행', off: '꺼짐' },
+    daily: '일일', weekly: '주간',
+    activeKey: '{key} 실행 중', activeMore: '{key} 외 {n}건 실행 중',
+    ratchetBad: '래칫 지표 {bad}/{total}개 기준선 초과', ratchetOk: '래칫 지표 {total}개 모두 기준선 안',
+    watchBad: '{names} 감시 확인 필요', watchOk: '감시 {n}곳 정상',
+    quotaAuth: '{names} 인증 오류 · 한도를 읽지 못했어요', quotaRow: '{provider} · 주간 {w} · 5시간 {h}',
+    briefStat: '조언 {n}건 · 이상 없음 {s}명', briefFailed: '자문 {n}명 점검 실패', briefActive: '읽을 조언 {n}건',
+    missed: '{at} 예약 뒤 {grace}분이 지났는데 실행 기록이 없어요.', tick: '점검', discovery: '발견',
+    guardBad: '가드 점검 실패: {text}', lastTick: '마지막 점검 {at}', activity: '작업 단위 활동',
+    mark: { ok: '정상', fail: '실패', missed: '누락', running: '실행 중', next: '예정', off: '예약 꺼짐', unwired: '실행 주체 없음', unknown: '결과 미확인', act: '작업 단위 활동' },
+  },
+  en: {
+    completed: 'Job completed', interrupted: 'Job was interrupted',
+    result: { 'judge-rejected': 'Judge rejected', filed: 'Ticket filed', none: 'No findings', 'no-candidates': 'No candidates', 'pending-approval': 'Awaiting approval', duplicate: 'Duplicate', skipped: 'Skipped', error: 'Error', ok: 'OK' },
+    mode: { shadow: 'shadow mode', live: 'live mode', on: 'live mode', 'dry-run': 'dry run', off: 'off' },
+    daily: 'daily', weekly: 'weekly',
+    activeKey: '{key} running', activeMore: '{key} and {n} more running',
+    ratchetBad: '{bad}/{total} ratchet metrics over baseline', ratchetOk: 'All {total} ratchet metrics within baseline',
+    watchBad: '{names} watch needs a check', watchOk: '{n} watch sources healthy',
+    quotaAuth: '{names} auth error · quota not read', quotaRow: '{provider} · weekly {w} · 5h {h}',
+    briefStat: '{n} advice · {s} all clear', briefFailed: '{n} advisor checks failed', briefActive: '{n} advice to read',
+    missed: 'No run recorded {grace} min after the {at} slot.', tick: 'Tick', discovery: 'Finding',
+    guardBad: 'Guard check failed: {text}', lastTick: 'Last tick {at}', activity: 'Factory work units',
+    mark: { ok: 'OK', fail: 'Failed', missed: 'Missed', running: 'Running', next: 'Scheduled', off: 'Schedule off', unwired: 'No runner', unknown: 'Outcome unknown', act: 'Factory work units' },
+  },
+};
+const jobText = lang => JOB_TEXT[lang === 'en' ? 'en' : 'ko'];
+const fillText = (s, vars) => s.replace(/\{(\w+)\}/g, (_, k) => (vars[k] ?? ''));
+
+/**
+ * Plain-language one-liner for a raw factory job summary, keeping every fact: `result=… mode=… cap={…}` becomes
+ * "판정 반려 · 기록만 모드 · 일일 0/1 · 주간 0/3"; `Job completed.` / `Job was interrupted.` are translated; plain text
+ * passes through as one trimmed line.
+ */
+export function humanizeJobSummary(rawSummary, jobId = '', lang = 'ko') {
+  void jobId;
+  const t = jobText(lang);
+  const line = (typeof rawSummary === 'string' ? rawSummary : '').replace(/\r\n?/g, '\n').trim().split('\n')[0].replace(/\s+/g, ' ').trim();
+  if (!line) return '';
+  if (/^job completed\.?$/i.test(line)) return t.completed;
+  if (/^job was interrupted\.?$/i.test(line)) return t.interrupted;
+  if (!/^[a-z][\w-]*=/i.test(line)) return line;
+  const cap = {};
+  const rest = line.replace(/\bcap=\{([^}]*)\}/i, (_, body) => {
+    for (const m of body.matchAll(/['"]?(\w+)['"]?\s*:\s*(\d+)/g)) cap[m[1]] = Number(m[2]);
+    return ' ';
+  });
+  const out = [];
+  for (const tok of rest.split(' ').filter(Boolean)) {
+    const i = tok.indexOf('=');
+    const key = i > 0 ? tok.slice(0, i).toLowerCase() : '';
+    const val = i > 0 ? tok.slice(i + 1) : tok;
+    if (key === 'result') out.push(t.result[val.toLowerCase()] || val);
+    else if (key === 'mode') out.push(t.mode[val.toLowerCase()] || val);
+    else out.push(key ? `${key} ${val}` : val);
+  }
+  if ('daily' in cap) out.push(`${t.daily} ${cap.dailyUsed ?? 0}/${cap.daily}`);
+  if ('weekly' in cap) out.push(`${t.weekly} ${cap.weeklyUsed ?? 0}/${cap.weekly}`);
+  return out.join(' · ');
+}
+
+const WEEKDAYS = [1, 2, 3, 4, 5];
+const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
+const hm = (h, m = 0) => h * 60 + m;
+const everyMin = (from, to, step) => Array.from({ length: Math.floor((to - from) / step) + 1 }, (_, i) => from + i * step);
+const BUILTIN_SPECS = {
+  'worker-tick': { days: WEEKDAYS, times: everyMin(hm(8), hm(18, 30), 30) },
+  'prod-scout': { days: EVERY_DAY, times: [hm(10), hm(15)] },
+  'morning-scan': { days: WEEKDAYS, times: [hm(8)] },
+  ratchet: { days: EVERY_DAY, times: [hm(7, 40)] },
+  memory: { days: EVERY_DAY, times: [hm(2, 10)] },
+  quota: { days: EVERY_DAY, times: everyMin(0, hm(23, 30), 30) },
+  retro: { days: [5], times: [hm(17)] },
+};
+const BRIEF_SPECS = {
+  weekday: { days: WEEKDAYS, times: [hm(9), hm(14)] },
+  // todo/advisor-brief.mjs runs every4h at lastScanAt + 4h, not on fixed clock slots: `everyMin` marks it anchored.
+  every4h: { days: EVERY_DAY, times: [], everyMin: 240 },
+  morning: { days: EVERY_DAY, times: [hm(8, 30)] },
+  manual: { days: [], times: [] },
+};
+
+/**
+ * Local-time slot spec `{ days: getDay() numbers, times: minutes of day }` for a built-in job; null when unknown.
+ * Factory cadences are reference text only (an external cron or launchd decides the real times); the advisor-brief
+ * spec mirrors todo/advisor-brief.mjs, with `everyMin` for the every4h schedule anchored to the last scan.
+ */
+export function jobScheduleSpec(jobId, briefsSchedule = 'weekday') {
+  const spec = jobId === 'advisor-brief' ? (BRIEF_SPECS[briefsSchedule] || BRIEF_SPECS.weekday) : BUILTIN_SPECS[jobId];
+  if (!spec) return null;
+  return { days: [...spec.days], times: [...spec.times], ...(spec.everyMin ? { everyMin: spec.everyMin } : {}) };
+}
+
+/** Scheduled minutes of day (0..1439, ascending) for one local date; [] when the spec does not run that day. */
+export function slotsForDate(spec, date) {
+  const d = date instanceof Date ? date : new Date(date);
+  if (!spec || !Array.isArray(spec.days) || !Number.isFinite(d.getTime()) || !spec.days.includes(d.getDay())) return [];
+  return [...spec.times].sort((a, b) => a - b);
+}
+
+const pad2 = n => String(n).padStart(2, '0');
+const hhmm = min => `${pad2(Math.floor(min / 60))}:${pad2(min % 60)}`;
+const minuteOfDay = d => d.getHours() * 60 + d.getMinutes();
+const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+const NO_NEXT = () => ({ at: null, inMin: null, labelHHMM: '', isToday: false });
+const nextAt = (at, now) => ({ at, inMin: Math.max(0, Math.ceil((at.getTime() - now.getTime()) / 60000)), labelHHMM: hhmm(minuteOfDay(at)), isToday: sameDay(at, now) });
+
+/** The first scheduled slot strictly after `nowDate` within a week; all-null when disabled or the spec never runs. */
+export function computeNextRun(spec, nowDate = new Date(), enabled = true) {
+  const now = nowDate instanceof Date ? nowDate : new Date(nowDate);
+  if (!enabled || !spec || !Number.isFinite(now.getTime())) return NO_NEXT();
+  for (let i = 0; i <= 7; i++) {
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i);
+    for (const t of slotsForDate(spec, day)) {
+      const at = new Date(day.getFullYear(), day.getMonth(), day.getDate(), Math.floor(t / 60), t % 60);
+      if (at.getTime() > now.getTime()) return nextAt(at, now);
+    }
+  }
+  return NO_NEXT();
+}
+
+const RUN_OUTCOMES = { ok: 'ok', success: 'ok', succeeded: 'ok', done: 'ok', fail: 'fail', failed: 'fail', error: 'fail', failure: 'fail', running: 'running', queued: 'running' };
+const runOutcome = v => RUN_OUTCOMES[String(v || '').toLowerCase()] || 'unknown';
+const msOf = v => { const ms = typeof v === 'string' && v.trim() ? Date.parse(v.trim()) : NaN; return Number.isFinite(ms) ? ms : null; };
+const localIso = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:00`;
+const WORKER_EXCLUDE = /morning|intake|scout|memory|dream|retro|ratchet|quota/i;
+const RUN_LABELS = { 'morning-scan': /morning|intake/i, memory: /memory|dream/i, retro: /retro/i, ratchet: /ratchet/i };
+
+function makeRun(jobId, idx, { at, endAt = '', outcome, label = '', key = '', summary = '', raw = null, source = '' }) {
+  const atMs = msOf(at);
+  if (atMs === null) return null;
+  const endMs = msOf(endAt);
+  return {
+    uid: `${jobId}-${atMs}-${idx}`, at, atMs, endAt: endMs !== null ? endAt : '',
+    durationSec: endMs !== null && endMs >= atMs ? Math.round((endMs - atMs) / 1000) : null,
+    outcome, label: str(label, 80), key: str(key, 64), summary: str(summary, 400).split('\n')[0], raw, source,
+  };
+}
+
+/** A health card by title (Korean or English), and its object rows. */
+const healthSection = (feed, titles) => (Array.isArray(feed?.health) ? feed.health : [])
+  .find(s => isObj(s) && titles.includes(String(s.title || '').trim().toLowerCase())) || null;
+const healthRows = section => (Array.isArray(section?.rows) ? section.rows.filter(isObj) : []);
+
+/** `MM-DD HH:MM` (or `YYYY-MM-DD HH:MM`) inside a health value, as a local ISO stamp; '' when absent. */
+function healthStamp(value, now) {
+  const m = /(?:(\d{4})-)?(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(value ?? ''));
+  if (!m) return '';
+  const year = m[1] ? Number(m[1]) : now.getFullYear();
+  let d = new Date(year, Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]));
+  if (!m[1] && d.getTime() - now.getTime() > 2 * 86400000) d = new Date(year - 1, Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]));
+  return Number.isFinite(d.getTime()) ? localIso(d) : '';
+}
+
+/** The run a feed.jobs entry describes, or null without a usable timestamp. */
+function feedJobRun(id, fj, rawJob) {
+  const at = fj?.startedAt || fj?.finishedAt;
+  if (!at) return null;
+  let outcome = fj.status === 'running' || fj.status === 'queued' ? 'running' : fj.status === 'ok' ? 'ok' : fj.status === 'fail' ? 'fail' : 'unknown';
+  if (/interrupted/i.test(fj.summary)) outcome = 'fail';
+  else if (outcome === 'unknown' && /^job completed/i.test(fj.summary)) outcome = 'ok';
+  return makeRun(id, 0, {
+    at, endAt: outcome === 'running' || !fj.startedAt ? '' : fj.finishedAt, outcome,
+    label: id, summary: fj.summary, raw: rawJob ?? fj, source: `feed.jobs.${id}`,
+  });
+}
+
+/** Feed run records (`feed.runs`) whose label matches `test`, as observability runs. */
+function feedRunsFor(id, feedRuns, test) {
+  return feedRuns.filter(r => test(String(r.label || ''))).map((r, i) => makeRun(id, i + 1, {
+    at: str(r.startedAt, 64) || str(r.endedAt, 64), endAt: str(r.endedAt, 64), outcome: runOutcome(r.outcome ?? r.status),
+    label: r.label, key: r.key, summary: r.summary || '', raw: r, source: 'feed.runs',
+  })).filter(Boolean);
+}
+
+/** Add `extra` runs that are not within five minutes of a run already listed (one event seen from two sources). */
+function mergeExtraRuns(runs, extra) {
+  for (const r of extra) if (r && !runs.some(x => Math.abs(x.atMs - r.atMs) < EXTRA_DEDUP_MS)) runs.push(r);
+  return runs;
+}
+
+/** Collapse marks of the same kind closer than eight minutes, only on very dense lanes; outcome marks always stay. */
+function thinMarks(marks) {
+  if (marks.length <= MARKS_DENSE) return marks;
+  const keep = new Set(['ok', 'fail', 'missed', 'running']);
+  const out = [];
+  for (const m of marks) {
+    const prev = out[out.length - 1];
+    if (!keep.has(m.kind) && prev && prev.kind === m.kind && m.min - prev.min < MARK_CLUSTER_MIN) {
+      prev.count = (prev.count || 1) + 1;
+      prev.tip = `${prev.tip.replace(/ ×\d+$/, '')} ×${prev.count}`;
+      continue;
+    }
+    out.push({ ...m });
+  }
+  return out;
+}
+
+/** Minutes of day from `HH:MM` or a 0..1439 integer; null otherwise. */
+function clockMin(v) {
+  if (typeof v === 'number') return Number.isInteger(v) && v >= 0 && v < 1440 ? v : null;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(typeof v === 'string' ? v.trim() : '');
+  return m && Number(m[1]) < 24 && Number(m[2]) < 60 ? hm(Number(m[1]), Number(m[2])) : null;
+}
+const dayMs = (d, min) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), Math.floor(min / 60), min % 60).getTime();
+const uniqSorted = list => [...new Set(list.filter(v => v !== null))].sort((a, b) => a - b);
+
+/**
+ * One day's slots (epoch ms) from a schedule the factory itself publishes: `feed.jobs[id].slots` (`HH:MM`, minutes of
+ * day or ISO stamps on that day) or `feed.jobs[id].schedule` `{ days?, times, enabled? }`. Null when the feed
+ * publishes neither: the board then does not know the real cron/launchd schedule.
+ */
+function feedScheduleSlots(rawJob, dayD) {
+  if (!isObj(rawJob)) return null;
+  if (Array.isArray(rawJob.slots)) {
+    return {
+      enabled: true,
+      slots: uniqSorted(rawJob.slots.map(s => {
+        const min = clockMin(s);
+        if (min !== null) return dayMs(dayD, min);
+        const ms = msOf(s);
+        return ms !== null && sameDay(new Date(ms), dayD) ? ms : null;
+      })),
+    };
+  }
+  const sch = rawJob.schedule;
+  if (!isObj(sch) || !Array.isArray(sch.times)) return null;
+  const enabled = sch.enabled !== false;
+  const days = Array.isArray(sch.days) ? sch.days.filter(d => Number.isInteger(d) && d >= 0 && d <= 6) : EVERY_DAY;
+  const times = uniqSorted(sch.times.map(clockMin));
+  return { enabled, slots: enabled ? slotsForDate({ days, times }, dayD).map(min => dayMs(dayD, min)) : [] };
+}
+
+const prevDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1, 12);
+const maxOrNull = (...vals) => { const v = vals.filter(x => x !== null); return v.length ? Math.max(...v) : null; };
+
+/** A feed job's multi-run history (`history` or `recentRuns`), or null when it publishes only its latest run. */
+const feedJobHistory = rawJob => {
+  const list = rawJob?.history ?? rawJob?.recentRuns;
+  return Array.isArray(list) ? list.filter(isObj) : null;
+};
+const historyEntryMs = e => msOf(e.startedAt) ?? msOf(e.finishedAt) ?? msOf(e.at);
+
+/**
+ * Where a job's schedule comes from and what it says for today:
+ * - `board`: the board's own advisor-brief timer (todo/advisor-brief.mjs semantics, incl. every4h from the last scan);
+ * - `feed`: `feed.jobs[id]` publishes slots/schedule (confirmed) or only `nextRunAt`;
+ * - `status`: worker-tick's `feed.status.nextRunAt`;
+ * - `preference`: only the workspace switch and reference cadence — the real cron/launchd schedule is unknown.
+ * Only a `confirmed` schedule may produce missed slots and recurring future marks, and only for slots the source can
+ * vouch for: `coverageMs` (telemetry reaches the end of the grace window) and `floorMs` (slots before it are unjudged).
+ * `prevSlots` are yesterday's slots, matched together with today's so one run near midnight satisfies one slot only.
+ */
+function jobSchedule(id, ctx, nowD) {
+  const nowMs = nowD.getTime();
+  const future = ms => (ms !== null && ms > nowMs ? ms : null);
+  const base = { source: 'preference', confirmed: false, enabled: true, slots: [], prevSlots: [], nextMs: null, nextKnown: false, coverageMs: null, floorMs: null, latestOnly: false, dueNow: false };
+  if (id === 'advisor-brief') {
+    const b = ctx.briefs;
+    if (!b) return { ...base, source: 'board', enabled: false };
+    const schedule = b.schedule || 'weekday';
+    const enabled = b.enabled !== false && schedule !== 'manual';
+    if (!enabled) return { ...base, source: 'board', enabled: false, nextKnown: true };
+    const spec = jobScheduleSpec(id, schedule);
+    const toldMs = msOf(b.nextRunAt);
+    const told = future(toldMs);
+    // /api/advisor-briefs keeps only the latest scan (latestOnly), and a reported next run already due means "due now".
+    const dueNow = b.scanning !== true && toldMs !== null && toldMs <= nowMs;
+    // A slot is judged only once the server proves the current schedule was already active at that slot; otherwise
+    // enabling or changing the schedule would backfill misses for slots that were never scheduled.
+    const cfg = isObj(b.config) ? b.config : {};
+    const activeSinceMs = msOf(b.scheduleActiveSince) ?? msOf(cfg.scheduleActiveSince) ?? msOf(cfg.updatedAt);
+    const out = {
+      ...base, source: 'board', confirmed: true, nextKnown: true, coverageMs: activeSinceMs !== null ? nowMs : null,
+      floorMs: activeSinceMs, latestOnly: true, dueNow,
+    };
+    if (spec.everyMin) {
+      const step = spec.everyMin * 60000;
+      const last = msOf(b.lastScanAt);
+      const due = last !== null ? last + step : null;
+      const start = told ?? future(due);
+      const slots = due !== null && due <= nowMs && sameDay(new Date(due), nowD) ? [due] : [];
+      for (let s = start; s !== null && sameDay(new Date(s), nowD); s += step) slots.push(s);
+      return { ...out, slots, nextMs: start };
+    }
+    const slots = slotsForDate(spec, nowD).map(min => dayMs(nowD, min));
+    const yd = prevDay(nowD);
+    const prevSlots = slotsForDate(spec, yd).map(min => dayMs(yd, min));
+    const computed = computeNextRun(spec, nowD, true).at;
+    return { ...out, slots, prevSlots, nextMs: told ?? (computed ? computed.getTime() : null) };
+  }
+  const raw = ctx.rawJobs[id];
+  const published = feedScheduleSlots(raw, nowD);
+  const feedNext = future(msOf(raw?.nextRunAt));
+  if (published) {
+    const nextMs = published.enabled ? feedNext ?? published.slots.find(s => s > nowMs) ?? null : null;
+    // feed.generatedAt dates the snapshot, not run history: feed.jobs carries one latest run per job. A slot can be
+    // judged only when the job publishes its run history (`history`/`recentRuns`) or says since when (`historySince`);
+    // a bounded history list vouches only from its oldest entry onwards.
+    const history = feedJobHistory(raw);
+    const historySince = msOf(raw.historySince);
+    const covered = history !== null || historySince !== null;
+    const oldest = history && history.length ? Math.min(...history.map(historyEntryMs).filter(ms => ms !== null)) : null;
+    const yd = prevDay(nowD);
+    return {
+      ...base, source: 'feed', confirmed: published.enabled, enabled: published.enabled, slots: published.slots, nextMs,
+      prevSlots: published.enabled ? feedScheduleSlots(raw, yd).slots : [],
+      nextKnown: !published.enabled || nextMs !== null, coverageMs: covered ? msOf(ctx.feed?.generatedAt) : null,
+      floorMs: historySince ?? (Number.isFinite(oldest) ? oldest : null),
+    };
+  }
+  if (feedNext !== null) return { ...base, source: 'feed', nextMs: feedNext, nextKnown: true };
+  if (id === 'worker-tick') {
+    const statusNext = future(msOf(ctx.feed?.status?.nextRunAt));
+    if (statusNext !== null) return { ...base, source: 'status', nextMs: statusNext, nextKnown: true };
+  }
+  return base;
+}
+
+/**
+ * Confirmed slots that passed their grace window with no real run. Each run satisfies at most one slot: a slot takes
+ * the earliest unused run inside `[slot − 10 min, slot + 15 min]` (cut before the next slot), and a slot is missed only
+ * when the source's telemetry covers the whole window (`coverageMs ≥ slot + 15 min`); otherwise its outcome is unknown.
+ * `slots` are chronological and may start with yesterday's, so a 23:55 run satisfies yesterday's 23:50 slot or else
+ * today's 00:00 slot, never both. Slots strictly before `floorMs` (overwritten runs, a schedule not yet active, history
+ * not yet recorded) cannot be judged and are never missed.
+ */
+function missedSlotsOf(slots, runMs, nowMs, coverageMs, floorMs = null) {
+  const used = new Set();
+  const missed = [];
+  slots.forEach((s, i) => {
+    const end = s + SLOT_GRACE_MIN * 60000;
+    const hi = i + 1 < slots.length && slots[i + 1] <= end ? slots[i + 1] - 1 : end;
+    const k = runMs.findIndex((r, j) => !used.has(j) && r >= s - SLOT_EARLY_MIN * 60000 && r <= hi);
+    if (k >= 0) used.add(k);
+    else if (end <= nowMs && coverageMs !== null && coverageMs >= end && !(floorMs !== null && s < floorMs)) missed.push(s);
+  });
+  return missed;
+}
+
+/** Per-job live facts: runner, runs, failure reason, healthy telemetry, summary, cause and raw sources. */
+function jobFacts(entry, ctx) {
+  const { feed, feedJobs, rawJobs, feedRuns, quotas, briefs, liveJudge, t, now } = ctx;
+  const id = entry.id;
+  const fj = feedJobs[id] || null;
+  const rawJob = rawJobs[id] ?? null;
+  const facts = {
+    runner: fj ? 'factory' : 'none', runs: [], activityRuns: [], running: fj?.status === 'running' || fj?.status === 'queued',
+    liveStep: '', activeKeys: [], factoryActive: false, failReason: '', healthy: false, summary: '', cause: '', lastTickAt: '',
+    rawSources: [], enabled: entry.enabled, switchDisabled: false, unmeasured: false, activeStartMs: null,
+  };
+  const base = feedJobRun(id, fj, rawJob);
+  if (base) facts.runs.push(base);
+  // A published run history adds the earlier runs the latest-run entry replaced (same event within 5 min: one run).
+  const history = feedJobHistory(rawJob);
+  if (history) {
+    mergeExtraRuns(facts.runs, history.map((e, i) => {
+      const run = feedJobRun(id, normalizeFeedJobs({ jobs: { [id]: { ...e, startedAt: e.startedAt || e.at } } })[id] || null, e);
+      return run ? { ...run, uid: `${id}-${run.atMs}-h${i}`, source: `feed.jobs.${id}.history` } : null;
+    }));
+  }
+  if (rawJob) facts.rawSources.push({ label: `feed.jobs.${id}`, data: rawJob });
+  const jobOk = fj?.status === 'ok' ? msOf(fj.finishedAt) ?? msOf(fj.startedAt) : null;
+
+  if (id === 'worker-tick') {
+    facts.runner = feed || liveJudge ? 'factory' : 'none';
+    const lanes = feed?.status?.lanes;
+    facts.activeKeys = [...new Set((Array.isArray(lanes?.activeKeys) ? lanes.activeKeys : []).map(laneLabel).filter(Boolean))];
+    // feed.status.state is active factory work, not the tick itself: context only, never the tick's running verdict.
+    facts.factoryActive = feed?.status?.state === 'running' || facts.activeKeys.length > 0;
+    if (facts.activeKeys.length) {
+      const [key, ...more] = facts.activeKeys;
+      facts.liveStep = more.length ? fillText(t.activeMore, { key, n: more.length }) : fillText(t.activeKey, { key });
+    }
+    // feed.runs are work units (one tick can start several): context, never the tick's own verdict.
+    facts.activityRuns = feedRunsFor(id, feedRuns, label => !WORKER_EXCLUDE.test(label));
+    // "Last tick" is only the guard's timestamp; it can sit beside a "Guard check failed" alert, so it is metadata.
+    const tick = healthSection(feed, ['마지막 점검', 'last tick', 'last check']);
+    facts.lastTickAt = healthRows(tick).map(r => healthStamp(r.value, now)).find(Boolean) || '';
+    if (facts.lastTickAt) facts.summary = fillText(t.lastTick, { at: facts.lastTickAt.slice(11, 16) });
+    const alerts = (Array.isArray(feed?.alerts) ? feed.alerts : []).filter(isObj);
+    const guard = alerts.find(a => a.level === 'bad' && /guard|가드/i.test(String(a.text ?? '')));
+    if (guard) {
+      const since = msOf(guard.since) ?? msOf(guard.at);
+      if (!(jobOk !== null && since !== null && jobOk > since)) {
+        facts.failReason = fillText(t.guardBad, { text: str(String(guard.text ?? ''), 200) });
+        facts.cause = guard.since ? `since ${str(String(guard.since), 40)}` : '';
+      }
+      facts.rawSources.push({ label: 'feed.alerts', data: alerts });
+    }
+    if (isObj(feed?.status)) facts.rawSources.push({ label: 'feed.status', data: feed.status });
+    if (tick) facts.rawSources.push({ label: `feed.health · ${tick.title}`, data: tick });
+  } else if (id === 'prod-scout') {
+    // Discovery events are candidate lifecycle records, not scout runs: the verdict comes from feed.jobs only.
+    const disc = normalizeFeedDiscoveries(feed);
+    facts.runner = fj || disc || liveJudge ? 'factory' : 'none';
+    if (disc) facts.rawSources.push({ label: 'feed.discoveries', data: { ...feed.discoveries, recent: `[${disc.recent.length}]` } });
+  } else if (id === 'morning-scan') {
+    facts.runner = fj || feed ? 'factory' : 'none';
+    facts.runs.push(...feedRunsFor(id, feedRuns, label => RUN_LABELS[id].test(label)));
+    const watch = healthSection(feed, ['감시', 'monitoring', 'watch']);
+    const rows = healthRows(watch);
+    const bad = rows.filter(r => r.level === 'bad' && !(jobOk !== null && jobOk > (healthRowMs(r, watch, now) ?? Infinity)));
+    if (bad.length) {
+      facts.failReason = fillText(t.watchBad, { names: bad.map(r => str(r.label, 40)).join(', ') });
+      facts.cause = bad.map(r => `${str(r.label, 40)} ${str(String(r.value ?? ''), 120)}`).join(' · ');
+    } else if (rows.length && rows.every(r => r.level === 'ok')) {
+      facts.healthy = true;
+      facts.summary = fillText(t.watchOk, { n: rows.length });
+    }
+    if (watch) facts.rawSources.push({ label: `feed.health · ${watch.title}`, data: watch });
+  } else if (id === 'ratchet') {
+    facts.runner = fj || feed ? 'factory' : 'none';
+    facts.runs.push(...feedRunsFor(id, feedRuns, label => RUN_LABELS[id].test(label)));
+    const sec = healthSection(feed, ['래칫', 'ratchet', 'ratchets']);
+    const rows = healthRows(sec);
+    // `warn` rows and failure text ("Measurement failed") are problems too.
+    // Failure text counts in a value (a metric named "tsc errors" is not one), or as a "measurement failed" label.
+    const problem = r => r.level === 'bad' || r.level === 'warn'
+      || (r.level !== 'ok' && (/fail|error|실패/i.test(String(r.value ?? '')) || /measurement failed|측정 실패/i.test(String(r.label ?? ''))));
+    // A problem row is superseded only when it carries its own stamp, provably older than the last ok ratchet run.
+    const bad = rows.filter(r => problem(r) && !(jobOk !== null && jobOk > (healthRowMs(r, sec, now) ?? Infinity)));
+    // board_feed.py marks a verified passing metric `level: "ok"`; "Unknown"/"Uninitialized" rows (level null) measured
+    // nothing, and `factory-ratchet check` exits 0 on such a report, so the job's own ok cannot vouch for them.
+    const metrics = rows.filter(r => !problem(r));
+    const okRows = metrics.filter(r => r.level === 'ok');
+    if (bad.length) {
+      facts.failReason = fillText(t.ratchetBad, { bad: bad.length, total: rows.length });
+      facts.cause = bad.map(r => `${str(r.label, 60)} ${str(String(r.value ?? ''), 60)}`).join(' · ');
+    } else if (metrics.length) {
+      if (okRows.length === metrics.length) {
+        facts.healthy = true;
+        facts.summary = fillText(t.ratchetOk, { total: okRows.length });
+      } else {
+        facts.unmeasured = true;
+      }
+    } else if (fj?.status === 'ok') {
+      // No metric rows at all (or only superseded problems): the job's own ok is the only evidence.
+      facts.healthy = true;
+    }
+    if (sec) facts.rawSources.push({ label: `feed.health · ${sec.title}`, data: sec });
+  } else if (id === 'memory') {
+    facts.runner = fj || liveJudge ? 'factory' : 'none';
+    facts.runs.push(...feedRunsFor(id, feedRuns, label => RUN_LABELS[id].test(label)));
+  } else if (id === 'quota') {
+    const list = (Array.isArray(quotas) ? quotas : []).filter(isObj);
+    facts.runner = list.length ? 'board' : fj ? 'factory' : 'none';
+    const auth = list.filter(q => q.status === 'auth_error');
+    const pctText = v => (v === null || v === undefined || v === '' ? '—' : `${Math.round(Number(v))}%`);
+    // A configured provider whose limits were never read (`status: ''`, both windows null) proves nothing yet.
+    const read = list.some(q => q.status === 'ok' || Number.isFinite(q.window5hPct) || Number.isFinite(q.windowWeeklyPct));
+    if (auth.length) facts.failReason = fillText(t.quotaAuth, { names: auth.map(q => str(q.provider, 40)).join(', ') });
+    else if (read || fj?.status === 'ok') facts.healthy = true;
+    else facts.unmeasured = true;
+    if (list.length) {
+      facts.summary = list.filter(q => q.status !== 'auth_error')
+        .map(q => fillText(t.quotaRow, { provider: str(q.provider, 40), w: pctText(q.windowWeeklyPct), h: pctText(q.window5hPct) })).join(' / ');
+      facts.rawSources.push({ label: 'quotas', data: list });
+    }
+  } else if (id === 'advisor-brief') {
+    facts.runner = 'board';
+    // The switch shows what it changes: `config.enabled`, and only while a timed schedule is chosen.
+    facts.enabled = Boolean(briefs) && briefs.enabled !== false && (briefs.schedule || 'weekday') !== 'manual';
+    facts.switchDisabled = Boolean(briefs) && briefs.schedule === 'manual';
+    if (briefs) {
+      facts.running = briefs.scanning === true;
+      facts.activeStartMs = facts.running ? msOf(briefs.scanStartedAt) : null;
+      const advised = count(briefs.advised);
+      const silent = count(briefs.silent);
+      const failed = count(briefs.failed);
+      const allFailed = failed > 0 && advised === 0 && silent === 0;
+      facts.failReason = str(briefs.lastError, 300) || (allFailed ? fillText(t.briefFailed, { n: failed }) : '');
+      if (briefs.lastScanAt) {
+        mergeExtraRuns(facts.runs, [makeRun(id, 0, {
+          at: briefs.lastScanAt, outcome: allFailed ? 'fail' : 'ok', label: 'scan',
+          summary: fillText(t.briefStat, { n: advised, s: silent }), raw: { lastScanAt: briefs.lastScanAt, advised, silent, failed }, source: 'advisor-briefs.lastScan',
+        })]);
+      }
+      facts.summary = [fillText(t.briefStat, { n: advised, s: silent }), count(briefs.activeAdvice) ? fillText(t.briefActive, { n: count(briefs.activeAdvice) }) : '']
+        .filter(Boolean).join(' · ');
+      facts.rawSources.push({ label: '/api/advisor-briefs', data: briefs });
+    }
+  } else if (RUN_LABELS[id]) {
+    facts.runs.push(...feedRunsFor(id, feedRuns, label => RUN_LABELS[id].test(label)));
+  }
+  return facts;
+}
+
+/** A health row's own time: `at`/`since`/`updatedAt` on the row or its section, or a stamp inside the value. */
+function healthRowMs(row, section, now) {
+  for (const v of [row.at, row.since, row.updatedAt, section?.at, section?.since, section?.updatedAt]) {
+    const ms = msOf(v);
+    if (ms !== null) return ms;
+  }
+  return msOf(healthStamp(row.value, now));
+}
+
+/**
+ * Observability records for every schedule plus the board's own `advisor-brief` timer, newest runs first, with
+ * today's 24-hour marks and status-filter counts. Status priority: running → fail → missed → unwired → manual → ok → idle.
+ * `briefs` is `{ enabled, schedule, scanning, scanStartedAt?, lastScanAt, lastError, advised, silent, failed, activeAdvice,
+ * nextRunAt, scheduleActiveSince? }` or null; without `scheduleActiveSince` the advisor timer never reports a miss.
+ * `scheduleSource` says who decides the times (see jobSchedule); missed slots and recurring future marks need a
+ * confirmed source, and `nextKnown: false` means the real next run was not reported.
+ */
+export function buildJobObservability({ schedules = [], feed = null, quotas = [], briefs = null, liveJudge = null, jobRuns = null, now = new Date(), lang = 'ko' } = {}) {
+  const t = jobText(lang);
+  const nowD = now instanceof Date ? now : new Date(now);
+  const nowMs = nowD.getTime();
+  const nowMin = minuteOfDay(nowD);
+  const rawJobs = {};
+  const rawList = feed?.jobs;
+  for (const [id, j] of Array.isArray(rawList) ? rawList.filter(isObj).map(j => [j.id, j]) : isObj(rawList) ? Object.entries(rawList) : []) {
+    if (typeof id === 'string' && isObj(j)) rawJobs[id] = j;
+  }
+  const ctx = {
+    feed: isObj(feed) ? feed : null, feedJobs: normalizeFeedJobs(feed), rawJobs,
+    feedRuns: (Array.isArray(feed?.runs) ? feed.runs : []).filter(isObj),
+    quotas, briefs: isObj(briefs) ? briefs : null, liveJudge, t, now: nowD,
+  };
+  const entries = (Array.isArray(schedules) ? schedules : [])
+    .filter(j => isObj(j) && typeof j.id === 'string' && JOB_ID.test(j.id))
+    .map(j => ({ id: j.id, ownerAdvisorId: str(j.ownerAdvisorId, 64), enabled: Boolean(j.enabled) }));
+  if (!entries.some(e => e.id === 'advisor-brief')) entries.push({ id: 'advisor-brief', ownerAdvisorId: 'ceo', enabled: false });
+  const inFlight = id => Boolean(jobRuns && typeof jobRuns.has === 'function' && jobRuns.has(id));
+
+  const jobs = entries.map(entry => {
+    const f = jobFacts(entry, ctx);
+    const id = entry.id;
+    const runs = sortByAtDesc(f.runs);
+    const activity = sortByAtDesc(f.activityRuns);
+    const latest = runs[0] || null;
+    const wired = f.runner !== 'none';
+    const enabled = f.enabled;
+    const sched = jobSchedule(id, ctx, nowD);
+    const todayRuns = runs.filter(r => sameDay(new Date(r.atMs), nowD));
+    const running = f.running || inFlight(id) || latest?.outcome === 'running';
+    // Every recorded run feeds the matcher (a 23:55 run can satisfy a 00:00 slot); only today's runs become marks.
+    const runMsAsc = runs.map(r => r.atMs);
+    // A run in flight may be the run of a past slot: match it by its start time, or judge nothing until it settles.
+    const activeStartMs = running ? (runs.find(r => r.outcome === 'running')?.atMs ?? f.activeStartMs ?? null) : null;
+    if (activeStartMs !== null && !runMsAsc.includes(activeStartMs)) runMsAsc.push(activeStartMs);
+    runMsAsc.sort((a, b) => a - b);
+    const judge = sched.confirmed && wired && !(running && activeStartMs === null);
+    const floorMs = maxOrNull(sched.floorMs, sched.latestOnly && runMsAsc.length ? runMsAsc[runMsAsc.length - 1] : null);
+    const missedMs = judge
+      ? missedSlotsOf(uniqSorted([...sched.prevSlots, ...sched.slots]), runMsAsc, nowMs, sched.coverageMs, floorMs).filter(ms => sameDay(new Date(ms), nowD))
+      : [];
+    const missedSlots = missedMs.map(ms => minuteOfDay(new Date(ms)));
+    let status;
+    if (running) status = 'running';
+    else if (f.failReason || latest?.outcome === 'fail') status = 'fail';
+    else if (missedSlots.length) status = 'missed';
+    else if (!wired && !runs.length) status = 'unwired';
+    else if (sched.source !== 'preference' && sched.nextKnown && !sched.enabled && wired) status = 'manual';
+    else if (f.healthy || (!f.unmeasured && runs.some(r => r.outcome === 'ok'))) status = 'ok';
+    else status = 'idle';
+    if (id === 'advisor-brief' && !ctx.briefs) status = 'idle';
+
+    const next = wired && sched.nextMs !== null ? nextAt(new Date(sched.nextMs), nowD) : NO_NEXT();
+    const rawSummary = str(rawJobs[id]?.summary, 600);
+    const lastSettled = runs.find(r => r.outcome !== 'running') || null;
+    const summary = f.failReason || f.liveStep || f.summary
+      || humanizeJobSummary(rawSummary || lastSettled?.summary || '', id, lang)
+      || (lastSettled ? [lastSettled.label, lastSettled.key].filter(Boolean).join(' · ') : '');
+    const cause = f.cause || (status === 'missed' ? fillText(t.missed, { at: hhmm(missedSlots[missedSlots.length - 1]), grace: SLOT_GRACE_MIN }) : '');
+
+    const marks = todayRuns.map(r => {
+      const min = minuteOfDay(new Date(r.atMs));
+      return { min, kind: r.outcome, uid: r.uid, tip: [hhmm(min), t.mark[r.outcome] || r.outcome, r.key].filter(Boolean).join(' · ') };
+    });
+    for (const r of activity.filter(x => sameDay(new Date(x.atMs), nowD))) {
+      const min = minuteOfDay(new Date(r.atMs));
+      marks.push({ min, kind: 'act', uid: r.uid, tip: [hhmm(min), t.mark.act, r.key, t.mark[r.outcome]].filter(Boolean).join(' · ') });
+    }
+    if (status === 'running' && !todayRuns.some(r => r.outcome === 'running')) {
+      marks.push({ min: nowMin, kind: 'running', tip: `${hhmm(nowMin)} · ${t.mark.running}${f.liveStep ? ` · ${f.liveStep}` : ''}` });
+    }
+    for (const s of missedSlots) marks.push({ min: s, kind: 'missed', tip: `${hhmm(s)} · ${t.mark.missed}` });
+    // Future marks only from what a real scheduler said: every confirmed slot, or the one reported next run.
+    const futureMins = wired && sched.confirmed ? sched.slots.filter(s => s > nowMs).map(s => minuteOfDay(new Date(s))) : [];
+    if (next.at && next.isToday && !futureMins.includes(minuteOfDay(next.at))) futureMins.push(minuteOfDay(next.at));
+    // `atMs` lets the live clock mark a slot elapsed once it passes, without a full repaint.
+    for (const min of futureMins) marks.push({ min, kind: 'next', atMs: dayMs(nowD, min), tip: `${hhmm(min)} · ${t.mark.next}` });
+    marks.sort((a, b) => a.min - b.min);
+
+    return {
+      id, ownerAdvisorId: entry.ownerAdvisorId, enabled, runner: f.runner, wired, status, boardTimer: id === 'advisor-brief',
+      scheduleSource: sched.source, scheduleConfirmed: sched.confirmed, nextKnown: wired && sched.nextKnown, switchDisabled: f.switchDisabled,
+      liveStep: f.liveStep, activeKeys: f.activeKeys, factoryActive: f.factoryActive, lastTickAt: f.lastTickAt,
+      dueNow: wired && enabled && sched.dueNow && !running,
+      lastRunAt: lastSettled?.at || latest?.at || '', durationSec: lastSettled?.durationSec ?? null,
+      nextRunAt: next.at ? next.at.toISOString() : '', next,
+      summary, rawSummary, cause, failReason: f.failReason,
+      recentRuns: runs.slice(0, RECENT_RUNS_MAX), runCount: runs.length,
+      activityRuns: activity.slice(0, RECENT_RUNS_MAX), activityCount: activity.length,
+      todayMarks: thinMarks(marks), missedSlots, rawSources: f.rawSources,
+    };
+  });
+  const counts = { all: jobs.length, running: 0, issue: 0, ok: 0, unwired: 0, manual: 0, idle: 0 };
+  for (const j of jobs) {
+    if (j.status === 'fail' || j.status === 'missed') counts.issue++;
+    else counts[j.status]++;
+  }
+  return { jobs, counts };
+}
+
+const sortByAtDesc = runs => runs.map((r, i) => ({ r, i })).sort((a, b) => (b.r.atMs - a.r.atMs) || (a.i - b.i)).map(x => x.r);
 
 /* ───────────── Parallel agent lanes & host telemetry (Settings → Parallel agents) ───────────── */
 const clampInt = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(n)));

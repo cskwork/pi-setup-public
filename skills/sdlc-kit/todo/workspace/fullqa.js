@@ -1,0 +1,1045 @@
+// FullQA workspace view: Quiet-Monolith 4-tier QA dashboard with 1-click actions,
+// in-app 0600 credential setup, 24/7 launchd schedule switches, and hover/focus tooltips.
+
+const TIERS = [
+  { tier: 1, cost: '$0', titleKey: 'fullqa.t1', descKey: 'fullqa.t1Desc', tipKey: 'fullqa.t1Tip' },
+  { tier: 2, cost: '$0', titleKey: 'fullqa.t2', descKey: 'fullqa.t2Desc', tipKey: 'fullqa.t2Tip' },
+  { tier: 3, cost: 'OAuth', titleKey: 'fullqa.t3', descKey: 'fullqa.t3Desc', tipKey: 'fullqa.t3Tip' },
+  { tier: 4, cost: 'OAuth', titleKey: 'fullqa.t4', descKey: 'fullqa.t4Desc', tipKey: 'fullqa.t4Tip' },
+];
+
+function statusTone(status) {
+  if (status === 'passed') return 'ok';
+  if (status === 'failed') return 'fail';
+  if (status === 'skipped') return 'skip';
+  return 'idle';
+}
+
+function fmtMs(ms) {
+  if (typeof ms !== 'number' || Number.isNaN(ms)) return '—';
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+}
+
+function fmtAt(iso) {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return String(iso).slice(0, 16);
+  }
+}
+
+export function createFullqaView(root, { api, h, icon, viewHead, toast, tr }) {
+  const getOverview = () => api('/api/fullqa');
+  const post = body => api('/api/fullqa', { method: 'POST', body });
+
+  const state = {
+    lang: 'en',
+    loading: false,
+    loadedOnce: false,
+    runningKey: '',
+    savingCreds: false,
+    togglingSched: 0,
+    error: '',
+    installed: true,
+    hint: '',
+    projects: [],
+    oauth: null,
+    budget: null,
+    selectedProject: '',
+    selectedEnv: '',
+    runFilter: 'all',
+    runs: [],
+    proposals: [],
+    creds: null,
+    schedules: null,
+    schedIntervalMin: 15,
+    schedDailyTime: '08:00',
+    authDrawerOpen: false,
+    selectedRunId: '',
+    focusedCheckId: '',
+    artifactPreview: null,
+  };
+
+  const t = (key, fallback = key, vars = null) => {
+    const val = typeof tr === 'function' ? tr(key) : '';
+    let out = val && val !== key ? val : fallback;
+    if (vars && typeof out === 'string') {
+      for (const [k, v] of Object.entries(vars)) {
+        out = out.replaceAll(`{${k}}`, String(v));
+      }
+    }
+    return out;
+  };
+
+  const statusText = status => {
+    if (status === 'passed') return t('fullqa.stPassed', 'Passed');
+    if (status === 'failed') return t('fullqa.stFailed', 'Failed');
+    if (status === 'skipped') return t('fullqa.stSkipped', 'Skipped');
+    return t('fullqa.stIdle', 'Idle');
+  };
+
+  const tierShort = tier => t(`fullqa.tierShort${tier}`, `T${tier}`);
+
+  const fieldLabel = f => {
+    if (f.fieldRole === 'teacher') return t('fullqa.roleTeacher', 'Teacher account');
+    if (f.fieldRole === 'student') return t('fullqa.roleStudent', 'Student account');
+    if (f.fieldRole === 'username') return t('fullqa.roleUsername', 'Login ID');
+    if (f.fieldRole === 'password') return t('fullqa.rolePassword', 'Password');
+    if (f.fieldRole === 'siteCode') return t('fullqa.roleSiteCode', 'Site code');
+    if (f.fieldRole === 'token') return t('fullqa.roleToken', 'Access token');
+    return f.label || f.key;
+  };
+
+  const fieldStatusLabel = st => {
+    if (st === 'auto') return t('fullqa.fieldAuto', 'Auto');
+    if (st === 'set') return t('fullqa.fieldSet', 'Saved');
+    return t('fullqa.fieldUnset', 'Not set');
+  };
+
+  const formatRunSummary = r => {
+    if (r?.counts && typeof r.counts.total === 'number' && r.counts.total > 0) {
+      const parts = [
+        `${t('fullqa.stPassed', 'Passed')} ${r.counts.passed || 0}`,
+        ...(r.counts.failed ? [`${t('fullqa.stFailed', 'Failed')} ${r.counts.failed}`] : []),
+        ...(r.counts.skipped ? [`${t('fullqa.stSkipped', 'Skipped')} ${r.counts.skipped}`] : []),
+      ];
+      return parts.join(' · ');
+    }
+    return r?.summary || '';
+  };
+
+  const formatProposal = p => {
+    const raw = String(p.title || p.id || '');
+    let scope = p.scope || '';
+    if (!scope && /\[Tier\s*3\s+direct\]/i.test(raw)) scope = 'direct';
+    if (!scope && /\[Tier\s*3\s+blast-radius\]/i.test(raw)) scope = 'blast-radius';
+    const title = raw.replace(/^\[Tier\s*\d+[^\]]*\]\s*/i, '').trim() || p.id;
+    const kindBadge = p.kind === 'locator-heal'
+      ? t('fullqa.propKindHeal', 'Fix broken selector')
+      : t('fullqa.propKindTest', 'Add auto test');
+    const scopeBadge = scope === 'direct'
+      ? t('fullqa.propScopeDirect', 'Changed page')
+      : scope === 'blast-radius'
+        ? t('fullqa.propScopeBlast', 'Related page')
+        : '';
+    return { title, kindBadge, scopeBadge, reason: p.reason || '' };
+  };
+
+  function currentProject() {
+    return state.projects.find(p => p.id === state.selectedProject) || state.projects[0] || null;
+  }
+
+  async function loadProjectDetails(projectId, envName) {
+    if (!projectId) {
+      state.runs = [];
+      state.proposals = [];
+      state.creds = null;
+      state.schedules = null;
+      return;
+    }
+    const data = await post({ op: 'runs', project: projectId, env: envName || undefined, limit: 30 });
+    state.runs = Array.isArray(data.runs) ? data.runs : [];
+    state.proposals = Array.isArray(data.proposals) ? data.proposals : [];
+    state.creds = data.creds || null;
+    state.schedules = data.schedules || null;
+    state.schedIntervalMin = Number(data.schedules?.tier1?.intervalMinutes) || 15;
+    state.schedDailyTime = data.schedules?.tier4?.time || '08:00';
+    if (state.selectedRunId && !state.runs.some(r => r.runId === state.selectedRunId)) {
+      state.selectedRunId = '';
+      state.artifactPreview = null;
+    }
+  }
+
+  async function refresh() {
+    state.loading = true;
+    state.error = '';
+    draw();
+    try {
+      const data = await getOverview();
+      state.loadedOnce = true;
+      state.installed = data.installed !== false;
+      state.hint = data.hint || '';
+      state.projects = Array.isArray(data.projects) ? data.projects : [];
+      state.oauth = data.oauth || null;
+      state.budget = data.budget || null;
+
+      if (!state.selectedProject || !state.projects.some(p => p.id === state.selectedProject)) {
+        state.selectedProject = state.projects[0]?.id || '';
+      }
+      const proj = currentProject();
+      if (proj && (!state.selectedEnv || !proj.envs.includes(state.selectedEnv))) {
+        state.selectedEnv = proj.envs[0] || '';
+      }
+      if (state.installed && state.selectedProject) {
+        await loadProjectDetails(state.selectedProject, state.selectedEnv);
+      }
+    } catch (err) {
+      state.error = err?.message || 'Failed to load FullQA status';
+    } finally {
+      state.loading = false;
+      draw();
+    }
+  }
+
+  async function triggerRun(tier) {
+    const proj = currentProject();
+    if (!proj || !state.selectedEnv || state.runningKey) return;
+    state.runningKey = `${proj.id}:${state.selectedEnv}:${tier}`;
+    state.error = '';
+    draw();
+    try {
+      const res = await post({
+        op: 'run',
+        project: proj.id,
+        env: state.selectedEnv,
+        tier,
+      });
+      if (res.run?.runId) state.selectedRunId = res.run.runId;
+      const tierLabel = tier === 'quick' ? t('fullqa.quickRun', 'Quick Check (T1+T2)') : `Tier ${tier}`;
+      toast?.(`${proj.id}/${state.selectedEnv} ${tierLabel}: ${statusText(res.run?.status)}`);
+      await refresh();
+    } catch (err) {
+      state.error = err?.message || `Run failed (${tier})`;
+    } finally {
+      state.runningKey = '';
+      draw();
+    }
+  }
+
+  async function saveCreds(vars) {
+    const proj = currentProject();
+    if (!proj || !state.selectedEnv || state.savingCreds) return;
+    state.savingCreds = true;
+    state.error = '';
+    draw();
+    try {
+      const res = await post({ op: 'creds-set', project: proj.id, env: state.selectedEnv, vars });
+      state.creds = res.creds || state.creds;
+      state.authDrawerOpen = false;
+      toast?.(t('fullqa.credsSaved', 'Credentials saved (0600 local only)'));
+    } catch (err) {
+      state.error = err?.message || 'Failed to save credentials';
+    } finally {
+      state.savingCreds = false;
+      draw();
+    }
+  }
+
+  async function toggleSchedule(tier, enabled, extra = {}) {
+    const proj = currentProject();
+    if (!proj || !state.selectedEnv || state.togglingSched) return;
+    state.togglingSched = tier;
+    state.error = '';
+    draw();
+    try {
+      const payload = {
+        op: 'schedule-toggle',
+        project: proj.id,
+        env: state.selectedEnv,
+        tier,
+        enabled,
+        ...(tier === 1 ? { intervalMin: extra.intervalMin ?? state.schedIntervalMin } : {}),
+        ...(tier === 4 ? { time: extra.time ?? state.schedDailyTime } : {}),
+      };
+      const res = await post(payload);
+      if (res.schedules) {
+        state.schedules = res.schedules;
+        state.schedIntervalMin = Number(res.schedules.tier1?.intervalMinutes) || state.schedIntervalMin;
+        state.schedDailyTime = res.schedules.tier4?.time || state.schedDailyTime;
+      }
+      toast?.(enabled
+        ? t('fullqa.schedOnToast', `Tier ${tier} schedule saved`)
+        : t('fullqa.schedOffToast', `Tier ${tier} schedule disabled`));
+    } catch (err) {
+      state.error = err?.message || 'Failed to toggle schedule';
+    } finally {
+      state.togglingSched = 0;
+      draw();
+    }
+  }
+
+  async function promoteProposal(proposalId) {
+    const proj = currentProject();
+    if (!proj) return;
+    try {
+      const res = await post({ op: 'promote', project: proj.id, proposalId });
+      toast?.(`${t('fullqa.promoted', 'Sent to Inbox')}: ${res.createdId}`);
+    } catch (err) {
+      state.error = err?.message || 'Failed to send proposal to Inbox';
+      draw();
+    }
+  }
+
+  async function loadArtifact(runId, filePath) {
+    const proj = currentProject();
+    if (!proj || !filePath) return;
+    const fileName = String(filePath).split('/').pop();
+    try {
+      state.artifactPreview = await post({ op: 'artifact', project: proj.id, runId, file: fileName });
+      draw();
+    } catch (err) {
+      state.error = err?.message || 'Failed to open artifact';
+      draw();
+    }
+  }
+
+  function filteredRuns() {
+    return state.runs.filter(r => {
+      if (state.runFilter === 'all') return true;
+      if (state.runFilter === 'failed') return r.status === 'failed';
+      return String(r.tier) === state.runFilter;
+    });
+  }
+
+  function statusRank(status) {
+    if (status === 'failed') return 0;
+    if (status === 'skipped') return 1;
+    return 2;
+  }
+
+  function safeHttpUrl(raw) {
+    const s = String(raw || '').trim();
+    if (!/^https?:\/\//i.test(s) || s.includes('[REDACTED')) return '';
+    return s;
+  }
+
+  function resolveRepro(check, run) {
+    const base = check?.repro && typeof check.repro === 'object' ? { ...check.repro } : {};
+    const failedReqs = Array.isArray(base.failedRequests) && base.failedRequests.length > 0
+      ? base.failedRequests
+      : (Array.isArray(check?.sideEffects) ? check.sideEffects.map(s => `[${s.kind}] ${s.message}`) : []);
+    const targetUrl = base.targetUrl || check?.url || '';
+    const steps = Array.isArray(base.steps) && base.steps.length > 0
+      ? base.steps
+      : (check?.status === 'failed' && targetUrl
+        ? [t('fullqa.reproFallbackStep', `Open ${targetUrl} and check for the observed error below.`, { url: targetUrl })]
+        : []);
+    const out = {
+      role: base.role || '',
+      account: base.account || '',
+      course: base.course || check?.course || '',
+      targetUrl,
+      entryHint: base.entryHint || '',
+      steps,
+      expected: base.expected || '',
+      observed: base.observed || (check?.status === 'failed' ? (check.detail || '') : ''),
+      failedRequests: failedReqs,
+    };
+    const hasData = Boolean(
+      out.role || out.account || out.course || out.entryHint || out.steps.length > 0 || out.failedRequests.length > 0 || (check?.status === 'failed' && (out.targetUrl || out.observed)),
+    );
+    return hasData ? out : null;
+  }
+
+  function formatReproPlainText(check, run, projectName) {
+    const r = resolveRepro(check, run);
+    const lines = [
+      `[FullQA ${t('fullqa.reproTitle', 'How to Reproduce')}] ${projectName || run?.project || ''}/${run?.env || ''} · ${check?.title || check?.id || ''}`,
+    ];
+    if (r?.role || r?.account) {
+      lines.push(`${t('fullqa.reproRole', 'Role')} / ${t('fullqa.reproAccount', 'Account')}: ${[r.role, r.account].filter(Boolean).join(' · ')}`);
+    }
+    if (r?.course) lines.push(`${t('fullqa.reproCourse', 'Course / Target')}: ${r.course}`);
+    if (r?.entryHint || r?.targetUrl) {
+      lines.push(`${t('fullqa.reproUrl', 'Page / Entry')}: ${r.entryHint || r.targetUrl}`);
+    }
+    if (r?.steps?.length) {
+      lines.push(`${t('fullqa.reproSteps', 'Steps to reproduce')}:`);
+      r.steps.forEach((s, i) => lines.push(`${i + 1}. ${s}`));
+    }
+    if (r?.expected) lines.push(`${t('fullqa.reproExpected', 'Expected')}: ${r.expected}`);
+    if (r?.observed) lines.push(`${t('fullqa.reproObserved', 'Observed')}: ${r.observed}`);
+    if (r?.failedRequests?.length) {
+      lines.push(`${t('fullqa.reproFailedReqs', 'Failed requests / errors')}:`);
+      for (const req of r.failedRequests) lines.push(`- ${req}`);
+    }
+    return lines.join('\n');
+  }
+
+  async function copyText(text, okMsg) {
+    if (!text) return;
+    try {
+      if (globalThis.navigator?.clipboard?.writeText) {
+        await globalThis.navigator.clipboard.writeText(text);
+        toast?.(okMsg);
+        return;
+      }
+    } catch { /* fallback below */ }
+    try {
+      const ta = globalThis.document?.createElement?.('textarea');
+      if (ta && globalThis.document?.body) {
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        globalThis.document.body.appendChild(ta);
+        ta.select();
+        globalThis.document.execCommand?.('copy');
+        ta.remove();
+        toast?.(okMsg);
+      }
+    } catch { /* ignore copy failure */ }
+  }
+
+  function renderReproBlock(check, run, { expanded = false } = {}) {
+    const r = resolveRepro(check, run);
+    if (!r) return '';
+    const openUrl = safeHttpUrl(r.targetUrl);
+    const metaCells = [];
+    if (r.role) {
+      metaCells.push(`<div class="fqa-repro-kv"><span class="fqa-repro-kv-label">${h(t('fullqa.reproRole', 'Role'))}</span><span class="fqa-repro-kv-val">${h(r.role)}</span></div>`);
+    }
+    if (r.account) {
+      metaCells.push(`<div class="fqa-repro-kv"><span class="fqa-repro-kv-label">${h(t('fullqa.reproAccount', 'Account'))}</span><span class="fqa-repro-kv-val"><code class="mono">${h(r.account)}</code><button type="button" class="fqa-btn-ghost" data-fqa-copy-text="${h(r.account)}">${h(t('fullqa.reproCopyAccount', 'Copy'))}</button></span></div>`);
+    }
+    if (r.course) {
+      metaCells.push(`<div class="fqa-repro-kv"><span class="fqa-repro-kv-label">${h(t('fullqa.reproCourse', 'Course / Target'))}</span><span class="fqa-repro-kv-val">${h(r.course)}</span></div>`);
+    }
+    if (r.entryHint || r.targetUrl) {
+      const urlDisp = r.entryHint || r.targetUrl;
+      metaCells.push(`<div class="fqa-repro-kv"><span class="fqa-repro-kv-label">${h(t('fullqa.reproUrl', 'Page / Entry'))}</span><span class="fqa-repro-kv-val">${openUrl ? `<a href="${h(openUrl)}" target="_blank" rel="noopener noreferrer">${h(urlDisp)}</a>` : h(urlDisp)}</span></div>`);
+    }
+
+    const inner = `<div class="fqa-repro-box ${check.status === 'failed' ? 'is-fail' : ''}">
+      <div class="fqa-repro-head">
+        <strong>${h(t('fullqa.reproTitle', 'How to Reproduce'))}</strong>
+        <div class="fqa-repro-head-acts">
+          <button type="button" class="fqa-btn-secondary" data-fqa-copy-repro="${h(run.runId)}" data-fqa-copy-check="${h(check.id || '')}">${h(t('fullqa.reproCopyAll', 'Copy repro guide'))}</button>
+          ${openUrl ? `<a class="fqa-btn-ghost" href="${h(openUrl)}" target="_blank" rel="noopener noreferrer">${h(t('fullqa.reproOpenUrl', 'Open page'))}</a>` : ''}
+        </div>
+      </div>
+      ${metaCells.length > 0 ? `<div class="fqa-repro-meta">${metaCells.join('')}</div>` : ''}
+      ${r.steps.length > 0 ? `<div class="fqa-repro-steps-wrap"><span class="fqa-repro-kv-label">${h(t('fullqa.reproSteps', 'Steps to reproduce'))}</span><ol class="fqa-repro-steps">${r.steps.map(s => `<li>${h(s)}</li>`).join('')}</ol></div>` : ''}
+      ${(r.expected || r.observed) ? `<div class="fqa-repro-compare">
+        ${r.expected ? `<div class="fqa-repro-compare-item"><span class="fqa-repro-kv-label">${h(t('fullqa.reproExpected', 'Expected'))}</span><span>${h(r.expected)}</span></div>` : ''}
+        ${r.observed ? `<div class="fqa-repro-compare-item ${check.status === 'failed' ? 'is-observed' : ''}"><span class="fqa-repro-kv-label">${h(t('fullqa.reproObserved', 'Observed'))}</span><span>${h(r.observed)}</span></div>` : ''}
+      </div>` : ''}
+      ${r.failedRequests.length > 0 ? `<div class="fqa-repro-errs">
+        <strong>${h(t('fullqa.reproFailedReqs', 'Failed requests / errors'))} (${r.failedRequests.length})</strong>
+        <ul class="mono">${r.failedRequests.map(req => `<li>${h(req)}</li>`).join('')}</ul>
+      </div>` : ''}
+    </div>`;
+
+    if (expanded) return inner;
+    return `<details class="fqa-repro-details"><summary>${h(t('fullqa.reproToggle', 'Show account & repro steps'))}${r.account ? ` · ${h([r.role, r.account].filter(Boolean).join(' '))}` : ''}</summary>${inner}</details>`;
+  }
+
+  function sortChecksFailureFirst(checks) {
+    return (checks || [])
+      .map((c, idx) => ({ c, idx }))
+      .sort((a, b) => (statusRank(a.c.status) - statusRank(b.c.status)) || (a.idx - b.idx))
+      .map(x => x.c);
+  }
+
+  function collectActiveAlerts(proj) {
+    const items = [];
+    const seenTiers = new Set();
+    for (const r of state.runs) {
+      if (state.selectedEnv && r.env !== state.selectedEnv) continue;
+      if (seenTiers.has(r.tier)) continue;
+      seenTiers.add(r.tier);
+
+      let addedForRun = 0;
+      if (r.leakScan && r.leakScan.ok === false) {
+        items.push({
+          runId: r.runId,
+          tier: r.tier,
+          env: r.env,
+          checkId: '',
+          group: '',
+          title: t('fullqa.alertLeak', 'Secret leak detected in run artifacts'),
+          detail: r.summary || '',
+          screenshot: '',
+        });
+        addedForRun += 1;
+      }
+      for (const c of r.checks || []) {
+        if (c.status === 'failed') {
+          items.push({
+            runId: r.runId,
+            tier: r.tier,
+            env: r.env,
+            checkId: c.id || '',
+            group: c.group || '',
+            title: c.title || c.id || tierShort(r.tier),
+            detail: c.detail || statusText('failed'),
+            screenshot: c.evidence?.screenshot || '',
+            repro: resolveRepro(c, r),
+          });
+          addedForRun += 1;
+        }
+      }
+      if (r.status === 'failed' && addedForRun === 0) {
+        items.push({
+          runId: r.runId,
+          tier: r.tier,
+          env: r.env,
+          checkId: '',
+          group: '',
+          title: tierShort(r.tier),
+          detail: r.summary || statusText('failed'),
+          screenshot: '',
+        });
+      }
+    }
+
+    const otherEnvCounts = new Map();
+    const latestMap = proj?.latest || {};
+    for (const [key, rec] of Object.entries(latestMap)) {
+      if (!rec || rec.status !== 'failed') continue;
+      const envName = key.split(':')[0];
+      if (!envName || envName === state.selectedEnv) continue;
+      const failCount = Number(rec.counts?.failed) || 1;
+      otherEnvCounts.set(envName, (otherEnvCounts.get(envName) || 0) + failCount);
+    }
+    const otherEnvs = [...otherEnvCounts.entries()].map(([env, count]) => ({ env, count }));
+    return { items, otherEnvs };
+  }
+
+  function renderPriorityAlert(alerts, proj) {
+    if (alerts.items.length === 0 && alerts.otherEnvs.length === 0 && !state.error) return '';
+    const totalCount = alerts.items.length + (state.error ? 1 : 0);
+    const headline = totalCount > 0
+      ? t('fullqa.alertTitle', `Error Alert · ${totalCount} issue(s) need attention`, { n: totalCount })
+      : t('fullqa.alertTitleEnvOnly', 'Error Alert · Failure detected in another environment');
+    const primaryTier = alerts.items[0]?.tier || 'quick';
+    const shown = alerts.items.slice(0, 8);
+    const hiddenCount = Math.max(0, alerts.items.length - shown.length);
+
+    return `<section id="fqa-priority-alert" class="fqa-priority-alert" role="alert" aria-live="assertive">
+      <div class="fqa-alert-head">
+        <div class="fqa-alert-title-wrap">
+          <span class="fqa-alert-icon" aria-hidden="true">${typeof icon === 'function' ? icon('alert') : '!'}</span>
+          <div>
+            <h2 class="fqa-alert-title">${h(headline)}</h2>
+            <p class="fqa-alert-sub">${h(t('fullqa.alertSub', 'Failures are pinned here first. Click an item to inspect details and evidence immediately.'))}</p>
+          </div>
+        </div>
+        <div class="fqa-alert-actions">
+          ${alerts.items.length > 0 ? `<button type="button" class="fqa-btn-secondary" id="fqa-alert-filter-failed">${h(t('fullqa.alertFilterBtn', 'Show failed only'))}</button>` : ''}
+          ${proj && state.selectedEnv ? `<button type="button" class="fqa-btn-danger" id="fqa-alert-rerun" data-fqa-rerun-tier="${h(primaryTier)}" ${state.runningKey ? 'disabled' : ''}>${state.runningKey ? h(t('fullqa.running', 'Running…')) : h(t('fullqa.alertRerunBtn', 'Re-run check'))}</button>` : ''}
+        </div>
+      </div>
+      ${state.error ? `<div class="fqa-alert-list"><div class="fqa-alert-row"><span class="fqa-badge fail">${h(t('fullqa.stFailed', 'Failed'))}</span><span class="fqa-alert-row-detail">${h(state.error)}</span></div></div>` : ''}
+      ${shown.length > 0 ? `<div class="fqa-alert-list">${shown.map(item => `
+        <div class="fqa-alert-row">
+          <span class="fqa-badge fail">${h(tierShort(item.tier))}</span>
+          ${item.group ? `<span class="fqa-mini-pill warn">${h(item.group)}</span>` : ''}
+          <span class="fqa-alert-row-title">${h(item.title)}</span>
+          <span class="fqa-alert-row-detail">${h(item.detail)}</span>
+          <span class="fqa-alert-row-acts">
+            <button type="button" class="fqa-btn-ghost" data-fqa-jump-run="${h(item.runId)}" data-fqa-jump-check="${h(item.checkId)}">${h(item.repro ? t('fullqa.reproJumpBtn', 'Repro steps') : t('fullqa.alertJump', 'Inspect'))}</button>
+            ${item.repro ? `<button type="button" class="fqa-btn-ghost" data-fqa-copy-repro="${h(item.runId)}" data-fqa-copy-check="${h(item.checkId)}">${h(t('fullqa.reproCopyShort', 'Copy repro'))}</button>` : ''}
+            ${item.screenshot ? `<button type="button" class="fqa-btn-ghost" data-fqa-jump-art="${h(item.runId)}" data-fqa-jump-file="${h(item.screenshot)}">${h(t('fullqa.viewShot', 'Screenshot'))}</button>` : ''}
+          </span>
+          ${item.repro && (item.repro.account || item.repro.course) ? `<div class="fqa-alert-repro-tags">
+            ${item.repro.account ? `<span class="fqa-mini-pill">${h(t('fullqa.reproAccount', 'Account'))}: ${h([item.repro.role, item.repro.account].filter(Boolean).join(' · '))}</span>` : ''}
+            ${item.repro.course ? `<span class="fqa-mini-pill">${h(t('fullqa.reproCourse', 'Course / Target'))}: ${h(item.repro.course)}</span>` : ''}
+          </div>` : ''}
+        </div>`).join('')}
+        ${hiddenCount > 0 ? `<p class="fqa-muted">${h(t('fullqa.alertMore', `+${hiddenCount} more failure(s) in run details below`, { n: hiddenCount }))}</p>` : ''}
+      </div>` : ''}
+      ${alerts.otherEnvs.length > 0 ? `<div class="fqa-alert-other-envs">
+        ${alerts.otherEnvs.map(o => `<button type="button" class="fqa-env-alert-btn" data-fqa-env-jump="${h(o.env)}">${h(t('fullqa.alertOtherEnv', `Other environment failed: ${o.env} (${o.count}) → Switch`, { env: o.env, n: o.count }))}</button>`).join('')}
+      </div>` : ''}
+    </section>`;
+  }
+
+  function renderGroupMatrix() {
+    const latestT2 = state.runs.find(r => r.tier === 2 && (!state.selectedEnv || r.env === state.selectedEnv) && Array.isArray(r.checks) && r.checks.some(c => c.group));
+    if (!latestT2) return '';
+
+    const groups = new Map();
+    for (const c of latestT2.checks) {
+      const g = c.group || t('fullqa.groupOther', 'Other');
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(c);
+    }
+
+    const orderedGroups = [...groups.entries()]
+      .map(([name, list]) => ({
+        name,
+        items: sortChecksFailureFirst(list),
+        failCount: list.filter(c => c.status === 'failed').length,
+      }))
+      .sort((a, b) => (b.failCount - a.failCount));
+
+    const total = latestT2.checks.length;
+    const passed = latestT2.checks.filter(c => c.status === 'passed').length;
+    const failed = latestT2.checks.filter(c => c.status === 'failed').length;
+    const summaryText = failed > 0
+      ? t('fullqa.groupHasFail', `${failed} failed · ${passed}/${total} normal`, { failed, passed, total })
+      : t('fullqa.groupAllOk', `${passed}/${total} normal`, { passed, total });
+
+    return `<section class="fqa-group-card ${failed > 0 ? 'has-fail' : ''}" aria-label="${h(t('fullqa.groupTitle', 'Status by Group & Item'))}">
+      <div class="fqa-card-head">
+        <div>
+          <h3>${h(t('fullqa.groupTitle', 'Status by Group & Item'))}</h3>
+          <p class="fqa-muted">${h(latestT2.env)} · ${h(fmtAt(latestT2.finishedAt))} · ${h(fmtMs(latestT2.durationMs))}</p>
+        </div>
+        <span class="fqa-badge ${failed > 0 ? 'fail' : 'ok'}">${h(summaryText)}</span>
+      </div>
+      <div class="fqa-group-rows">
+        ${orderedGroups.map(g => `
+          <div class="fqa-group-row">
+            <span class="fqa-group-label">${h(g.name)}</span>
+            <div class="fqa-group-chips">
+              ${g.items.map(c => {
+                const tip = `${c.title || c.id}: ${c.detail || statusText(c.status)} (${fmtMs(c.durationMs)})`;
+                return `<button type="button" class="fqa-group-chip ${statusTone(c.status)}" data-fqa-jump-run="${h(latestT2.runId)}" data-fqa-jump-check="${h(c.id || '')}" data-tip="${h(tip)}" title="${h(tip)}"><span class="fqa-dot"></span><span>${h(c.title || c.id || '')}</span></button>`;
+              }).join('')}
+            </div>
+          </div>`).join('')}
+      </div>
+    </section>`;
+  }
+
+  function renderOauthBar() {
+    if (!state.oauth) return '';
+    const cl = state.oauth.claude || {};
+    const cx = state.oauth.codex || {};
+    const e2 = state.oauth.e2e || {};
+    const b = state.budget || { runs: 0, tokens: 0 };
+
+    const clTip = cl.loggedIn
+      ? `${t('fullqa.tipClaude', 'Claude Code OAuth (API cost $0)')} · ${cl.planTier || 'OAuth'}${cl.activeQuotaPct != null ? ` · 7d ${cl.activeQuotaPct}%` : ''}${cl.expiresAt ? ` · exp ${fmtAt(cl.expiresAt)}` : ''}`
+      : t('fullqa.tipClaudeOff', 'Claude OAuth not logged in');
+    const cxTip = cx.loggedIn
+      ? `${t('fullqa.tipCodex', 'Codex CLI OAuth (gpt-6.2-sol, API cost $0)')} · ${cx.statusText || 'ChatGPT'}`
+      : t('fullqa.tipCodexOff', 'Codex OAuth not logged in');
+    const e2Tip = e2.oauthPresent && !e2.expired
+      ? `${t('fullqa.tipE2e', 'TesterArmy e2e OAuth')} · ${e2.expiresInHours ?? '?'}h left`
+      : t('fullqa.tipE2eOff', 'e2e OAuth missing or expired');
+    const bTip = t('fullqa.tipBudget', 'Daily OAuth LLM run and token counter (hard cap prevents runaway usage)');
+
+    const pill = (name, ok, detail, tip) =>
+      `<span class="fqa-pill ${ok ? 'ok' : 'warn'}" data-tip="${h(tip)}" title="${h(tip)}" tabindex="0"><span class="fqa-dot"></span><strong>${h(name)}</strong>${detail ? `<span>${h(detail)}</span>` : ''}</span>`;
+
+    return `<div class="fqa-oauth" aria-label="OAuth & budget status">
+      ${pill('Claude', cl.loggedIn, cl.activeQuotaPct != null ? `${cl.activeQuotaPct}%` : '', clTip)}
+      ${pill('Codex', cx.loggedIn, cx.loggedIn ? '6.2' : 'off', cxTip)}
+      <span class="fqa-pill idle" data-tip="${h(bTip)}" title="${h(bTip)}" tabindex="0"><strong>${h(t('fullqa.budget', 'AI today'))}</strong><span class="mono">${b.runs}</span></span>
+    </div>`;
+  }
+
+  function renderOpsStrip() {
+    const creds = state.creds;
+    const sched = state.schedules;
+    const authReady = creds ? Boolean(creds.ready) : false;
+    const authKind = creds?.authKind || 'none';
+    const fields = creds?.fields || [];
+
+    const authSummary = !creds
+      ? t('fullqa.authUnknown', 'Select a project/env')
+      : authReady
+        ? (fields.every(f => f.status === 'auto')
+          ? t('fullqa.authAutoReady', 'Auto test accounts active (AUTO)')
+          : t('fullqa.authReadyDesc', 'All required credentials configured (0600 local)'))
+        : t('fullqa.authNeedsInput', 'Credentials needed for authenticated Tier 2 checks');
+
+    const authFormHtml = state.authDrawerOpen && creds ? `<form id="fqa-creds-form" class="fqa-creds-form">
+      ${fields.some(f => f.supportsAuto) ? `<div class="fqa-creds-quick">
+        <button type="button" class="fqa-btn-ghost" id="fqa-auto-creds" data-tip="${h(t('fullqa.tipAutoCreds', 'Automatically pick live teacher & student test accounts from the entry page'))}" title="${h(t('fullqa.tipAutoCreds', 'Automatically pick live teacher & student test accounts from the entry page'))}">${h(t('fullqa.useAuto', 'Use AUTO test accounts (1-click)'))}</button>
+      </div>` : ''}
+      <div class="fqa-creds-fields">
+        ${fields.map(f => `<label class="fqa-input-group" data-tip="${h(f.key)}" title="${h(f.key)}">
+          <span>${h(fieldLabel(f))} <em class="fqa-tag ${f.status === 'unset' ? 'warn' : 'ok'}">${h(fieldStatusLabel(f.status))}</em></span>
+          <input type="${f.secret ? 'password' : 'text'}" name="${h(f.key)}" autocomplete="off" placeholder="${f.supportsAuto ? 'AUTO' : (f.secret ? '••••••••' : '')}" />
+        </label>`).join('')}
+      </div>
+      <div class="fqa-form-actions">
+        <button type="submit" class="fqa-btn-primary" ${state.savingCreds ? 'disabled' : ''}>${state.savingCreds ? h(t('fullqa.saving', 'Saving…')) : h(t('fullqa.saveCreds', 'Save to local 0600 .env'))}</button>
+        <button type="button" class="fqa-btn-ghost" id="fqa-creds-cancel">${h(t('fullqa.cancel', 'Cancel'))}</button>
+      </div>
+    </form>` : '';
+
+    const t1On = Boolean(sched?.tier1?.loaded || sched?.tier1?.installed);
+    const t4On = Boolean(sched?.tier4?.loaded || sched?.tier4?.installed);
+
+    return `<section class="fqa-ops">
+      <article class="fqa-op-card">
+        <div class="fqa-op-head">
+          <div>
+            <h3>${h(t('fullqa.authTitle', 'Authentication'))}</h3>
+            <p class="fqa-muted">${h(authSummary)}</p>
+          </div>
+          <div class="fqa-op-right">
+            <span class="fqa-badge ${authReady ? 'ok' : 'skip'}">${authReady ? h(t('fullqa.ready', 'Ready')) : h(t('fullqa.needsSetup', 'Setup'))}</span>
+            ${fields.length > 0 ? `<button type="button" class="fqa-btn-secondary" id="fqa-creds-toggle" data-tip="${h(t('fullqa.tipAuthBtn', 'Edit local 0600 credentials for this environment (never committed to git)'))}" title="${h(t('fullqa.tipAuthBtn', 'Edit local 0600 credentials for this environment (never committed to git)'))}">${state.authDrawerOpen ? h(t('fullqa.close', 'Close')) : h(t('fullqa.editAuth', 'Configure'))}</button>` : ''}
+          </div>
+        </div>
+        ${fields.length > 0 ? `<div class="fqa-field-pills">${fields.map(f => `<span class="fqa-mini-pill ${f.status === 'unset' ? 'warn' : 'ok'}" data-tip="${h(f.key)}" title="${h(f.key)}">${h(fieldLabel(f))}: ${h(fieldStatusLabel(f.status))}</span>`).join('')}</div>` : ''}
+        ${authFormHtml}
+      </article>
+
+      <article class="fqa-op-card">
+        <div class="fqa-op-head">
+          <div>
+            <h3>${h(t('fullqa.schedTitle', '24/7 Auto Schedule (launchd)'))}</h3>
+            <p class="fqa-muted">${h(t('fullqa.schedSub', 'Toggle background checks on this Mac with one click'))}</p>
+          </div>
+        </div>
+        <div class="fqa-sched-list">
+          <div class="fqa-sched-row" data-tip="${h(t('fullqa.tipSchedT1', 'Runs Tier 1 HTTP + Chromium smoke on your chosen interval ($0 LLM). Alerts only on failure.'))}" title="${h(t('fullqa.tipSchedT1', 'Runs Tier 1 HTTP + Chromium smoke on your chosen interval ($0 LLM). Alerts only on failure.'))}">
+            <div>
+              <strong>${h(t('fullqa.schedT1', 'Tier 1 Heartbeat'))}</strong>
+              <span class="fqa-muted">$0 LLM · ${t1On ? h(t('fullqa.active', 'Active')) : h(t('fullqa.off', 'Off'))}</span>
+            </div>
+            <div class="fqa-sched-controls">
+              <select class="fqa-int-select" data-fqa-interval="1" aria-label="${h(t('fullqa.schedIntervalLabel', 'Heartbeat interval'))}" ${state.togglingSched ? 'disabled' : ''}>
+                ${[5, 10, 15, 30, 60].map(m => `<option value="${m}" ${state.schedIntervalMin === m ? 'selected' : ''}>${m}${h(t('fullqa.minUnit', 'm'))}</option>`).join('')}
+              </select>
+              <button type="button" class="fqa-switch-btn" role="switch" aria-checked="${t1On ? 'true' : 'false'}" data-fqa-sched="1" ${state.togglingSched ? 'disabled' : ''}>
+                <span class="switch" aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>
+          <div class="fqa-sched-row" data-tip="${h(t('fullqa.tipSchedT4', 'Runs Tier 4 budgeted morning patrol (default 08:00, customizable) on dev/audit only (never prod).'))}" title="${h(t('fullqa.tipSchedT4', 'Runs Tier 4 budgeted morning patrol (default 08:00, customizable) on dev/audit only (never prod).'))}">
+            <div>
+              <strong>${h(t('fullqa.schedT4', 'Tier 4 Morning Patrol'))}</strong>
+              <span class="fqa-muted">OAuth · ${t4On ? `${h(t('fullqa.active', 'Active'))} (${h(state.schedDailyTime)})` : h(t('fullqa.off', 'Off'))}</span>
+            </div>
+            <div class="fqa-sched-controls">
+              <input type="time" class="fqa-time-input mono" data-fqa-time="4" value="${h(state.schedDailyTime)}" aria-label="${h(t('fullqa.schedTimeLabel', 'Daily patrol time'))}" ${state.togglingSched ? 'disabled' : ''} />
+              <button type="button" class="fqa-switch-btn" role="switch" aria-checked="${t4On ? 'true' : 'false'}" data-fqa-sched="4" ${state.togglingSched ? 'disabled' : ''}>
+                <span class="switch" aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </article>
+    </section>`;
+  }
+
+  function draw() {
+    if (!root) return;
+    const proj = currentProject();
+    const quickBusy = state.runningKey === `${proj?.id}:${state.selectedEnv}:quick`;
+    const headActions = `<div class="fqa-head-actions">
+      <button type="button" class="fqa-btn-primary" id="fqa-quick-run" ${!proj || !state.selectedEnv || state.runningKey ? 'disabled' : ''} data-tip="${h(t('fullqa.tipQuickRun', 'Run Tier 1 (Heartbeat) + Tier 2 (Authenticated Regression) back-to-back at $0 LLM cost'))}" title="${h(t('fullqa.tipQuickRun', 'Run Tier 1 (Heartbeat) + Tier 2 (Authenticated Regression) back-to-back at $0 LLM cost'))}">
+        ${quickBusy ? h(t('fullqa.running', 'Running…')) : h(t('fullqa.quickRun', 'Quick Check (T1+T2)'))}
+      </button>
+      <button type="button" class="fqa-btn-secondary" id="fqa-refresh" ${state.loading ? 'disabled' : ''} data-tip="${h(t('fullqa.tipRefresh', 'Reload latest runs, OAuth status, credentials, and schedules'))}" title="${h(t('fullqa.tipRefresh', 'Reload latest runs, OAuth status, credentials, and schedules'))}">
+        ${state.loading ? h(t('fullqa.loading', 'Loading…')) : h(t('fullqa.refresh', 'Refresh'))}
+      </button>
+    </div>`;
+
+    const head = viewHead('fullqa', t('menu.fullqa', 'FullQA'), t('fullqa.sub', '4-tier deterministic + isolated OAuth QA'), headActions);
+
+    if (!state.installed) {
+      root.innerHTML = `${head}<div class="fqa-empty"><h3>${h(t('fullqa.notInstalled', 'FullQA CLI not found'))}</h3><p class="fqa-muted">${h(state.hint)}</p></div>`;
+      root.querySelector('#fqa-refresh')?.addEventListener('click', () => void refresh());
+      return;
+    }
+
+    const latestMap = proj?.latest || {};
+    const tierCards = TIERS.map(meta => {
+      const rec = latestMap[`${state.selectedEnv}:tier${meta.tier}`];
+      const status = rec?.status || 'idle';
+      const busy = state.runningKey === `${proj?.id}:${state.selectedEnv}:${meta.tier}`;
+      const tip = t(meta.tipKey, t(meta.descKey));
+      return `<article class="fqa-tier-card" data-tip="${h(tip)}" title="${h(tip)}">
+        <div class="fqa-tier-top">
+          <strong>${h(t(meta.titleKey, `Tier ${meta.tier}`))}</strong>
+          <span class="fqa-badge ${statusTone(status)}">${h(statusText(status))}</span>
+        </div>
+        <p class="fqa-tier-desc">${h(t(meta.descKey, ''))}</p>
+        <p class="fqa-tier-meta">${rec ? `${h(formatRunSummary(rec))} · ${h(fmtMs(rec.durationMs))} · ${h(fmtAt(rec.finishedAt))}` : h(t('fullqa.neverRun', 'Not run yet'))}</p>
+        <div class="fqa-tier-actions">
+          <button type="button" class="fqa-btn-secondary" data-fqa-run="${meta.tier}" ${!proj || !state.selectedEnv || state.runningKey ? 'disabled' : ''}>
+            ${busy ? h(t('fullqa.running', 'Running…')) : h(t('fullqa.runNow', 'Run'))}
+          </button>
+        </div>
+      </article>`;
+    }).join('');
+
+    const visibleRuns = filteredRuns();
+    const selectedRun = visibleRuns.find(r => r.runId === state.selectedRunId) || visibleRuns[0] || null;
+    const filters = [
+      ['all', t('fullqa.filterAll', 'All')],
+      ['1', 'T1'],
+      ['2', 'T2'],
+      ['3', 'T3'],
+      ['4', 'T4'],
+      ['failed', t('fullqa.filterFailed', 'Failed')],
+    ];
+
+    const runsHtml = visibleRuns.length === 0
+      ? `<p class="fqa-muted fqa-empty-inline">${h(t('fullqa.noRuns', 'No runs recorded yet. Click Quick Check (T1+T2) above to run your first check.'))}</p>`
+      : `<ul class="fqa-runs">${visibleRuns.map(r => `
+        <li>
+          <button type="button" class="fqa-run-row ${selectedRun?.runId === r.runId ? 'active' : ''}" data-fqa-select="${h(r.runId)}">
+            <span class="fqa-badge ${statusTone(r.status)}">${h(statusText(r.status))}</span>
+            <span class="fqa-run-id">${h(r.env)} · ${h(tierShort(r.tier))}</span>
+            <span class="fqa-run-sum">${h(formatRunSummary(r))}</span>
+            <span class="fqa-run-time mono">${h(fmtMs(r.durationMs))} · ${h(fmtAt(r.finishedAt))}</span>
+          </button>
+        </li>`).join('')}</ul>`;
+
+    const detailHtml = selectedRun ? `<div class="fqa-detail">
+      <div class="fqa-detail-head">
+        <div>
+          <strong class="mono">${h(selectedRun.runId)}</strong>
+          <p class="fqa-muted">${h(selectedRun.summary || '')}</p>
+        </div>
+        <div class="fqa-detail-badges">
+          ${selectedRun.leakScan ? `<span class="fqa-badge ${selectedRun.leakScan.ok ? 'ok' : 'fail'}" data-tip="${h(t('fullqa.tipLeakScan', 'Post-run artifact scan verifying zero raw JWTs or secrets were saved'))}" title="${h(t('fullqa.tipLeakScan', 'Post-run artifact scan verifying zero raw JWTs or secrets were saved'))}">${selectedRun.leakScan.ok ? h(t('fullqa.leakClean', '0 leaks')) : 'LEAK'}</span>` : ''}
+          <span class="fqa-badge ${statusTone(selectedRun.status)}">${h(statusText(selectedRun.status))}</span>
+        </div>
+      </div>
+      <ul class="fqa-checks">${sortChecksFailureFirst(selectedRun.checks).map(c => `
+        <li class="fqa-check-item" data-fqa-check-id="${h(c.id || '')}">
+          <div class="fqa-check-row ${c.status === 'failed' ? 'is-fail' : ''} ${state.focusedCheckId && c.id === state.focusedCheckId ? 'is-focus' : ''}">
+            <span class="fqa-badge ${statusTone(c.status)}">${h(statusText(c.status))}</span>
+            ${c.group ? `<span class="fqa-mini-pill">${h(c.group)}</span>` : ''}
+            <span class="fqa-check-title">${h(c.title || c.id || '')}</span>
+            <span class="fqa-check-detail">${h(c.detail || '')}</span>
+            <span class="fqa-muted mono">${h(fmtMs(c.durationMs))}</span>
+            ${c.evidence?.screenshot ? `<button type="button" class="fqa-btn-ghost" data-fqa-art="${h(selectedRun.runId)}" data-fqa-file="${h(c.evidence.screenshot)}">${h(t('fullqa.viewShot', 'Screenshot'))}</button>` : ''}
+            ${c.evidence?.snapshot ? `<button type="button" class="fqa-btn-ghost" data-fqa-art="${h(selectedRun.runId)}" data-fqa-file="${h(c.evidence.snapshot)}">${h(t('fullqa.viewDom', 'DOM'))}</button>` : ''}
+          </div>
+          ${renderReproBlock(c, selectedRun, { expanded: c.status === 'failed' })}
+        </li>`).join('')}</ul>
+      ${(selectedRun.newSideEffects || []).length > 0 ? `<div class="fqa-warn-box">
+        <strong>${h(t('fullqa.newSideEffects', 'New Side Effects'))} (${selectedRun.newSideEffects.length})</strong>
+        <ul>${selectedRun.newSideEffects.map(s => `<li>[${h(s.kind)}] ${h(s.message)}</li>`).join('')}</ul>
+      </div>` : ''}
+      ${(selectedRun.ignoredSideEffects || []).length > 0 ? `<details class="fqa-ignored">
+        <summary>${h(t('fullqa.ignoredSideEffects', 'Ignored known noise'))} (${selectedRun.ignoredSideEffects.length})</summary>
+        <ul>${selectedRun.ignoredSideEffects.map(s => `<li>[${h(s.kind)}] ${h(s.message)}</li>`).join('')}</ul>
+      </details>` : ''}
+      ${state.artifactPreview ? `<div class="fqa-artifact">
+        <div class="fqa-detail-head">
+          <strong class="mono">${h(state.artifactPreview.fileName)}</strong>
+          <button type="button" class="fqa-btn-ghost" id="fqa-close-art">${h(t('fullqa.close', 'Close'))}</button>
+        </div>
+        ${state.artifactPreview.dataUrl ? `<img src="${h(state.artifactPreview.dataUrl)}" alt="Failure screenshot" />` : `<pre class="mono">${h(state.artifactPreview.text || '')}</pre>`}
+      </div>` : ''}
+    </div>` : '';
+
+    const propsHtml = state.proposals.length === 0
+      ? `<p class="fqa-muted fqa-empty-inline">${h(t('fullqa.noProposals', 'No pending AI suggestions.'))}</p>`
+      : `<ul class="fqa-proposals">${state.proposals.map(p => {
+        const fp = formatProposal(p);
+        return `
+        <li class="fqa-prop-item">
+          <div class="fqa-prop-main">
+            <div class="fqa-prop-tags">
+              <span class="fqa-mini-pill ok">${h(fp.kindBadge)}</span>
+              ${fp.scopeBadge ? `<span class="fqa-mini-pill">${h(fp.scopeBadge)}</span>` : ''}
+              <span class="fqa-muted">${h(p.env || '')} · ${h(fmtAt(p.createdAt))}</span>
+            </div>
+            <strong>${h(fp.title)}</strong>
+            ${fp.reason ? `<p class="fqa-muted">${h(fp.reason)}</p>` : ''}
+            ${p.code ? `<details class="fqa-prop-code"><summary>${h(t('fullqa.viewCode', 'View suggested test code'))}</summary><pre class="mono">${h(p.code)}</pre></details>` : ''}
+          </div>
+          <button type="button" class="fqa-btn-secondary" data-fqa-promote="${h(p.id)}" data-tip="${h(t('fullqa.tipPromote', 'Sends this suggestion to the Inbox tab for approval'))}" title="${h(t('fullqa.tipPromote', 'Sends this suggestion to the Inbox tab for approval'))}">${h(t('fullqa.sendInbox', 'Request Approval'))}</button>
+        </li>`;
+      }).join('')}</ul>`;
+
+    const alerts = collectActiveAlerts(proj);
+    const priorityAlertHtml = renderPriorityAlert(alerts, proj);
+    const groupMatrixHtml = renderGroupMatrix();
+
+    root.innerHTML = `${head}
+      ${priorityAlertHtml}
+      <div class="fqa-bar">
+        <label class="fqa-select-wrap" data-tip="${h(t('fullqa.tipProject', 'Switch between registered FullQA projects'))}" title="${h(t('fullqa.tipProject', 'Switch between registered FullQA projects'))}">
+          <span>${h(t('fullqa.project', 'Project'))}</span>
+          <select id="fqa-project">
+            ${state.projects.map(p => `<option value="${h(p.id)}" ${p.id === state.selectedProject ? 'selected' : ''}>${h(p.name || p.id)}</option>`).join('')}
+          </select>
+        </label>
+        <div class="fqa-env-seg" role="group" aria-label="${h(t('fullqa.env', 'Environment'))}">
+          ${(proj?.envs || []).map(e => `<button type="button" class="fqa-seg-btn ${e === state.selectedEnv ? 'active' : ''}" data-fqa-env="${h(e)}" aria-pressed="${e === state.selectedEnv ? 'true' : 'false'}">${h(e)}</button>`).join('')}
+        </div>
+        ${renderOauthBar()}
+      </div>
+      ${groupMatrixHtml}
+      ${renderOpsStrip()}
+      <section class="fqa-tiers" aria-label="QA Tiers">${tierCards}</section>
+      <div class="fqa-split">
+        <section class="fqa-card">
+          <div class="fqa-card-head">
+            <h3>${h(t('fullqa.recentRuns', 'Recent Runs'))} <span class="fqa-muted">(${visibleRuns.length})</span></h3>
+            <div class="fqa-filters" role="group" aria-label="Filter runs">
+              ${filters.map(([key, lbl]) => `<button type="button" class="fqa-chip ${state.runFilter === key ? 'active' : ''}" data-fqa-filter="${h(key)}">${h(lbl)}</button>`).join('')}
+            </div>
+          </div>
+          ${runsHtml}
+          ${detailHtml}
+        </section>
+        <section class="fqa-card">
+          <div class="fqa-card-head">
+            <h3>${h(t('fullqa.proposals', 'AI Test & Fix Suggestions'))} <span class="fqa-muted">(${state.proposals.length})</span></h3>
+          </div>
+          <p class="fqa-muted fqa-prop-help">${h(t('fullqa.proposalsHelp', 'AI never edits your code directly.'))}</p>
+          ${propsHtml}
+        </section>
+      </div>`;
+
+    root.querySelector('#fqa-quick-run')?.addEventListener('click', () => void triggerRun('quick'));
+    root.querySelector('#fqa-refresh')?.addEventListener('click', () => void refresh());
+    root.querySelector('#fqa-project')?.addEventListener('change', async ev => {
+      state.selectedProject = ev.target.value;
+      const next = currentProject();
+      state.selectedEnv = next?.envs?.[0] || '';
+      state.selectedRunId = '';
+      state.artifactPreview = null;
+      state.authDrawerOpen = false;
+      await loadProjectDetails(state.selectedProject, state.selectedEnv).catch(err => { state.error = err.message; });
+      draw();
+    });
+    for (const btn of root.querySelectorAll('[data-fqa-env]')) {
+      btn.addEventListener('click', async () => {
+        state.selectedEnv = btn.dataset.fqaEnv;
+        state.authDrawerOpen = false;
+        await loadProjectDetails(state.selectedProject, state.selectedEnv).catch(err => { state.error = err.message; });
+        draw();
+      });
+    }
+    root.querySelector('#fqa-creds-toggle')?.addEventListener('click', () => {
+      state.authDrawerOpen = !state.authDrawerOpen;
+      draw();
+    });
+    root.querySelector('#fqa-creds-cancel')?.addEventListener('click', () => {
+      state.authDrawerOpen = false;
+      draw();
+    });
+    root.querySelector('#fqa-auto-creds')?.addEventListener('click', () => {
+      const vars = {};
+      for (const f of state.creds?.fields || []) {
+        if (f.supportsAuto) vars[f.key] = 'AUTO';
+      }
+      void saveCreds(vars);
+    });
+    root.querySelector('#fqa-creds-form')?.addEventListener('submit', ev => {
+      ev.preventDefault();
+      const fd = new FormData(ev.currentTarget);
+      const vars = {};
+      for (const [k, v] of fd.entries()) {
+        const clean = String(v || '').trim();
+        if (clean) vars[k] = clean;
+      }
+      if (Object.keys(vars).length === 0) {
+        state.error = t('fullqa.credsEmpty', 'Enter at least one value to save.');
+        draw();
+        return;
+      }
+      void saveCreds(vars);
+    });
+    root.querySelector('[data-fqa-interval="1"]')?.addEventListener('change', ev => {
+      const mins = Number(ev.target.value) || 15;
+      state.schedIntervalMin = mins;
+      const isOn = Boolean(state.schedules?.tier1?.loaded || state.schedules?.tier1?.installed);
+      if (isOn) void toggleSchedule(1, true, { intervalMin: mins });
+    });
+    root.querySelector('[data-fqa-time="4"]')?.addEventListener('change', ev => {
+      const val = String(ev.target.value || '').trim();
+      if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(val)) return;
+      state.schedDailyTime = val;
+      const isOn = Boolean(state.schedules?.tier4?.loaded || state.schedules?.tier4?.installed);
+      if (isOn) void toggleSchedule(4, true, { time: val });
+    });
+    for (const btn of root.querySelectorAll('[data-fqa-sched]')) {
+      btn.addEventListener('click', () => {
+        const tier = Number(btn.dataset.fqaSched);
+        const currentlyOn = btn.getAttribute('aria-checked') === 'true';
+        void toggleSchedule(tier, !currentlyOn);
+      });
+    }
+    for (const btn of root.querySelectorAll('[data-fqa-run]')) {
+      btn.addEventListener('click', () => void triggerRun(Number(btn.dataset.fqaRun)));
+    }
+    for (const btn of root.querySelectorAll('[data-fqa-filter]')) {
+      btn.addEventListener('click', () => {
+        state.runFilter = btn.dataset.fqaFilter;
+        draw();
+      });
+    }
+    for (const btn of root.querySelectorAll('[data-fqa-select]')) {
+      btn.addEventListener('click', () => {
+        state.selectedRunId = btn.dataset.fqaSelect;
+        state.focusedCheckId = '';
+        state.artifactPreview = null;
+        draw();
+      });
+    }
+    root.querySelector('#fqa-alert-filter-failed')?.addEventListener('click', () => {
+      state.runFilter = 'failed';
+      const firstFailed = state.runs.find(r => r.status === 'failed' && (!state.selectedEnv || r.env === state.selectedEnv));
+      if (firstFailed) state.selectedRunId = firstFailed.runId;
+      state.focusedCheckId = '';
+      draw();
+      root.querySelector('.fqa-detail')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    });
+    root.querySelector('#fqa-alert-rerun')?.addEventListener('click', ev => {
+      const raw = ev.currentTarget.dataset.fqaRerunTier;
+      const tier = raw === 'quick' ? 'quick' : (Number(raw) || 'quick');
+      void triggerRun(tier);
+    });
+    for (const btn of root.querySelectorAll('[data-fqa-jump-run]')) {
+      btn.addEventListener('click', () => {
+        state.runFilter = 'all';
+        state.selectedRunId = btn.dataset.fqaJumpRun || '';
+        state.focusedCheckId = btn.dataset.fqaJumpCheck || '';
+        state.artifactPreview = null;
+        draw();
+        const target = state.focusedCheckId
+          ? root.querySelector(`[data-fqa-check-id="${CSS?.escape ? CSS.escape(state.focusedCheckId) : state.focusedCheckId}"]`)
+          : root.querySelector('.fqa-detail');
+        target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      });
+    }
+    for (const btn of root.querySelectorAll('[data-fqa-jump-art]')) {
+      btn.addEventListener('click', async () => {
+        state.runFilter = 'all';
+        state.selectedRunId = btn.dataset.fqaJumpArt || '';
+        await loadArtifact(state.selectedRunId, btn.dataset.fqaJumpFile);
+        root.querySelector('.fqa-artifact')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      });
+    }
+    for (const btn of root.querySelectorAll('[data-fqa-env-jump]')) {
+      btn.addEventListener('click', async () => {
+        state.selectedEnv = btn.dataset.fqaEnvJump;
+        state.authDrawerOpen = false;
+        state.focusedCheckId = '';
+        await loadProjectDetails(state.selectedProject, state.selectedEnv).catch(err => { state.error = err.message; });
+        draw();
+      });
+    }
+    for (const btn of root.querySelectorAll('[data-fqa-promote]')) {
+      btn.addEventListener('click', () => void promoteProposal(btn.dataset.fqaPromote));
+    }
+    for (const btn of root.querySelectorAll('[data-fqa-art]')) {
+      btn.addEventListener('click', () => void loadArtifact(btn.dataset.fqaArt, btn.dataset.fqaFile));
+    }
+    for (const btn of root.querySelectorAll('[data-fqa-copy-repro]')) {
+      btn.addEventListener('click', () => {
+        const run = state.runs.find(r => r.runId === btn.dataset.fqaCopyRepro);
+        const check = run?.checks?.find(c => (c.id || '') === (btn.dataset.fqaCopyCheck || ''));
+        if (!run || !check) return;
+        const text = formatReproPlainText(check, run, currentProject()?.name || state.selectedProject);
+        void copyText(text, t('fullqa.reproCopied', 'Repro guide copied to clipboard'));
+      });
+    }
+    for (const btn of root.querySelectorAll('[data-fqa-copy-text]')) {
+      btn.addEventListener('click', () => {
+        void copyText(btn.dataset.fqaCopyText || '', t('fullqa.reproAccountCopied', 'Account name copied'));
+      });
+    }
+    root.querySelector('#fqa-close-art')?.addEventListener('click', () => {
+      state.artifactPreview = null;
+      draw();
+    });
+  }
+
+  return {
+    render(lang) {
+      state.lang = lang || 'en';
+      draw();
+      if (!state.loadedOnce && !state.loading) void refresh();
+    },
+    refresh,
+    isBusy: () => Boolean(state.runningKey || state.savingCreds || state.togglingSched),
+  };
+}
