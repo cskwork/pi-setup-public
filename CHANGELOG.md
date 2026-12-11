@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.9.0 — 2026-12-12
+
+### Changed
+
+- `skills/sdlc-kit` mirrors cskwork/sdlc-kit v3.24.21. Its Codex engine now defaults to GPT-6.3 Astra on the default service tier, not GPT-6.2 Sol on Fast.
+- `skills/db-intelligence` comes from cskwork/skills and has a shorter read-first description.
+- `AGENTS.md` follows the operating contract in THE-SYSTEM-PROMPT.
+
+### Added
+
+- `.github/workflows/sync-sdlc-kit.yml` keeps `skills/sdlc-kit` in step with cskwork/sdlc-kit `main` every day at 06:27 KST, and on manual dispatch.
+
 ## v0.8.0 — 2026-10-12
 
 ### Added
