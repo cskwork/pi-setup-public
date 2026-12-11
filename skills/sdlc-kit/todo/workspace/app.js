@@ -22,12 +22,15 @@ import { parseDoc, viewerHtml, exportMarkdown, replyLine } from './plannotator.j
 import {
   buildDecisionModel, sortRunsNewestFirst, kitStaleInfo, criticalAlerts, findLiveJudgeItem,
   normalizeFeedJudge, normalizeFeedDiscoveries, judgeVerdictsForKey, filterJudgeVerdicts, JUDGE_FILTERS,
+  normalizeFeedFlags, formatFactoryFlagCommand,
   normalizeJudgePolicy, formatJudgePolicyCommand, judgePoliciesMatch,
   sortTasksByPriority, sortDoneNewestFirst, normalizeFeedJobs, formatRunJobCommand, isJobRunnable,
   assessFeedFreshness, buildJobObservability, humanizeJobSummary, jobMatchesFilter, JOB_FILTERS,
   cleanDecisionTitle, FACTORY_FIX_TAG_RX,
   LANES_RANGE, normalizeHostTelemetry, normalizeParallelLanes, formatLanesCommand, evaluateLanesLoad,
   collectEvidenceItems, stripAtAGlanceEvidenceLine,
+  suggestionPrompt, isSuggestionPrompt, latestSuggestion, suggestionValue, promptAsks,
+  hasReplyPlaceholder, analyzeReplyLoop,
 } from './decision-view.mjs';
 import { renderMarkdown, addCopyButtons } from './markdown.js';
 import { gateOf, statusOf, ticketOf, feedEntryOf, displayCommand, shellWord, visibleText } from '../status.mjs';
@@ -224,6 +227,9 @@ const S = {
   hostLoading: false,
   lanesSending: false,
   lanesPending: null, // `lanes <N>` value sent to the factory that its feed has not confirmed yet
+  flagSending: false,
+  flagPending: {}, // `{ [flagId]: value }` sent via `flag <id>=<value>` awaiting feed confirmation
+  replyWarn: null, // `{ itemId, text }` when a manual reply matched a placeholder guard once
   skills: { view: 'common', bot: 'all' },
   open: new Set(['log']),
   lastTypingAt: 0,
@@ -259,6 +265,7 @@ function mergeWorkspace(saved) {
   const hidden = Array.isArray(prefs.menuHidden) ? prefs.menuHidden.filter(id => MENU_IDS.includes(id) && !PINNED_MENUS.includes(id)) : [];
   prefs.menuOrder = order;
   prefs.menuHidden = hidden;
+  prefs.defaultProject = typeof prefs.defaultProject === 'string' ? prefs.defaultProject.trim() : '';
 
   // Ensure #목표 room always exists first
   let rooms = Array.isArray(saved.rooms) && saved.rooms.length ? saved.rooms : base.rooms;
@@ -980,6 +987,7 @@ function renderInbox() {
   const current = all.find(it => it.id === S.inbox.id) || pending[0] || held[0];
   if (current) S.inbox.id = current.id;
   if (prevId && current && current.id !== prevId) {
+    S.replyWarn = null;
     if ($('#inbox-reply-input')) $('#inbox-reply-input').value = '';
     if ($('#inbox-ask-input')) $('#inbox-ask-input').value = '';
   }
@@ -1183,6 +1191,14 @@ function renderDecisionDetail(item) {
       ${dm.messageDraft ? renderMessageDraftCard(dm.messageDraft) : ''}
       ${dm.manualMessage ? `<p class="meta delegate-hint">${h(tr('inbox.delegateMsgHint'))}</p>` : ''}
 
+      ${dm.replyLoop?.stuck ? `
+        <div class="loop-warn" data-testid="reply-loop-warn" role="alert">
+          <p class="loop-warn-title">${h(dm.replyLoop.sameReplyCount >= 2
+            ? tr('inbox.loop.same', { n: dm.replyLoop.sameReplyCount })
+            : tr('inbox.loop.many', { n: dm.replyLoop.totalReplies }))}</p>
+          ${dm.replyLoop.latestAgentNote ? `<p class="meta">${h(tr('inbox.loop.agentNote', { note: dm.replyLoop.latestAgentNote }))}</p>` : ''}
+        </div>` : ''}
+
       ${dm.recommendation ? `
         <div class="pick" data-testid="recommendation-box">
           <p class="pick-kicker">${h(tr('inbox.aiPick'))}</p>
@@ -1196,6 +1212,8 @@ function renderDecisionDetail(item) {
               </dl>
             </details>` : ''}
         </div>` : ''}
+
+      ${dm.needsSuggestion ? renderSuggestionBox(item) : ''}
 
       ${!dm.compactContext || hasJudgeHumanNeeded ? jFoldHtml : ''}
 
@@ -1246,7 +1264,8 @@ function renderDecisionDetail(item) {
             <label class="vh" for="inbox-reply-input">${h(tr('inbox.replyLabel'))}</label>
             <input id="inbox-reply-input" autocomplete="off" data-enter="inbox-reply" placeholder="${h(tr('inbox.replyPlaceholder'))}">
             <button type="submit" class="btn">${icon('send', 18)}<span>${h(tr('send'))}</span></button>
-          </form>` : renderAskBox(item)}
+          </form>
+          ${S.replyWarn?.itemId === item.id ? `<p class="field-error" data-testid="reply-placeholder-warn" role="alert">${h(tr('inbox.reply.placeholderWarn'))}</p>` : ''}` : renderAskBox(item)}
       </div>
 
       ${hasDevInfo ? `
@@ -1463,6 +1482,60 @@ function openRunConfirmDialog(item) {
   dlg.querySelector('[data-action="close-layer"]')?.focus();
 }
 
+// A card with no suggested reply: one click has the AI read the card and propose the line to send.
+// The suggestion lives in the card's saved AI conversation, so it is still here after a reload.
+function renderSuggestionBox(item) {
+  const entry = S.asks.get(item.id);
+  if (!entry?.loaded && !entry?.loading) void ensureAsk(item.id, { render: true });
+  const msgs = entry?.messages || [];
+  const asking = Boolean(entry?.streaming) && isSuggestionPrompt(msgs.at(-1)?.text);
+  const found = asking ? null : latestSuggestion(msgs, item.waiting);
+  // A failed ask keeps an older suggestion on screen; the error says the new one did not come.
+  const failed = !asking && entry?.error && isSuggestionPrompt(entry.lastAsked) && promptAsks(entry.lastAsked, item.waiting) ? entry.error : '';
+  const failedHtml = failed ? `<p class="field-error">${h(failed)}</p>` : '';
+  // On a choice card only an option's own value is sent with one click.
+  const value = found && !found.unparsed ? suggestionValue(found.answer, item.choices) : '';
+  const loop = analyzeReplyLoop(item);
+  const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const alreadySent = Boolean(value && loop.lastReply && norm(value) === norm(loop.lastReply));
+  const oneClick = Boolean(value) && !found.hasBlank && !alreadySent;
+  const getBtn = (primary, label) => `<button type="button" class="btn${primary ? ' btn-primary btn-lg' : ''}" data-testid="btn-get-suggestion" data-action="ask-suggestion" data-id="${h(item.id)}"${entry?.streaming ? ' aria-disabled="true"' : ''}>${primary ? icon('check', 18) : ''}<span>${h(label)}</span></button>`;
+  if (asking) {
+    return `<div class="pick" data-testid="suggestion-box">
+      <p class="pick-kicker">${h(tr('inbox.suggest.kicker'))}</p>
+      <p class="chat-step"><span class="ph-dot col-working is-pulse" aria-hidden="true"></span>${h(tr('inbox.suggest.working'))} · ${h(stepLabel(entry.step))}</p>
+    </div>`;
+  }
+  if (found?.unparsed) {
+    return `<div class="pick" data-testid="suggestion-box">
+      <p class="pick-kicker">${h(tr('inbox.suggest.unparsed'))}</p>
+      <div class="doc">${renderMarkdown(found.text)}</div>
+      ${failedHtml}
+      <div class="actions">${getBtn(false, tr('inbox.suggest.again'))}</div>
+    </div>`;
+  }
+  if (found) {
+    return `<div class="pick" data-testid="suggestion-box">
+      <p class="pick-kicker">${h(tr('inbox.suggest.kicker'))}</p>
+      <h3 class="pick-label">${h(found.answer)}</h3>
+      ${found.why ? `<p class="pick-why">${h(found.why)}</p>` : ''}
+      ${found.hasBlank ? `<p class="meta">${h(tr('inbox.suggest.blank'))}</p>` : alreadySent ? `<p class="meta tone-warn" data-testid="suggestion-already-sent">${h(tr('inbox.suggest.alreadySent'))}</p>` : !value ? `<p class="meta">${h(tr('inbox.suggest.noOption'))}</p>` : ''}
+      ${failedHtml}
+      <div class="actions">
+        ${oneClick ? `<button type="button" class="btn btn-primary btn-lg" data-testid="btn-send-suggestion" data-action="pick-choice" data-id="${h(item.id)}" data-opt="${h(value)}">${icon('check', 18)}<span>${h(tr('inbox.suggest.send'))}</span></button>` : ''}
+        <button type="button" class="btn${oneClick ? '' : ' btn-primary btn-lg'}" data-testid="btn-edit-suggestion" data-action="edit-suggestion" data-id="${h(item.id)}" data-text="${h(found.answer)}">${h(tr('inbox.suggest.edit'))}</button>
+        ${getBtn(false, tr('inbox.suggest.again'))}
+      </div>
+    </div>`;
+  }
+  return `<div class="pick" data-testid="suggestion-box">
+    <p class="pick-kicker">${h(tr('inbox.suggest.none'))}</p>
+    <p class="pick-why">${h(tr('inbox.suggest.help'))}</p>
+    ${failedHtml}
+    <div class="actions">${getBtn(true, tr('inbox.suggest.get'))}</div>
+  </div>`;
+}
+
 function renderAskBox(item) {
   const entry = S.asks.get(item.id) || { loaded: false, loading: false, streaming: false, engines: [], engine: '', messages: [], text: '', step: null, error: '' };
   if (!entry.loaded && !entry.loading) void ensureAsk(item.id);
@@ -1672,6 +1745,62 @@ function renderBoardBar(allOpen, mode) {
   </div>`;
 }
 
+function knownProjects() {
+  const counts = new Map();
+  const names = new Map();
+  for (const p of S.briefs.data?.projects || []) {
+    if (p?.path && typeof p.path === 'string') {
+      counts.set(p.path, counts.get(p.path) || 0);
+      names.set(p.path, p.name || p.path.split(/[\\/]/).pop() || p.path);
+    }
+  }
+  for (const it of S.items) {
+    if (it?.project && typeof it.project === 'string') {
+      counts.set(it.project, (counts.get(it.project) || 0) + 1);
+      if (!names.has(it.project)) names.set(it.project, it.project.split(/[\\/]/).pop() || it.project);
+    }
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([p, count]) => ({ path: p, name: names.get(p) || p, count }));
+}
+
+function defaultProjectPath() {
+  const saved = S.ws.prefs.defaultProject;
+  if (saved === '__none__') return '';
+  if (saved) return saved;
+  return knownProjects()[0]?.path || '';
+}
+
+function adviceIdForItem(item) {
+  for (const e of item?.events || []) {
+    const m = typeof e?.what === 'string' ? e.what.match(/^advice:([a-z0-9_-]{1,64})$/) : null;
+    if (m) return m[1];
+  }
+  return '';
+}
+
+function adviceForItem(item) {
+  const id = adviceIdForItem(item);
+  return id ? adviceById(id) : null;
+}
+
+function todoWorkerQueuePos(item) {
+  if (!item || item.done) return 0;
+  const q = S.feed?.jobs?.['todo-worker']?.queueIds;
+  if (!Array.isArray(q)) return 0;
+  const idx = q.indexOf(item.id);
+  return idx >= 0 ? idx + 1 : 0;
+}
+
+function todoWorkerNextClock() {
+  const next = S.feed?.jobs?.['todo-worker']?.nextRunAt;
+  if (!next || typeof next !== 'string') return '';
+  const d = new Date(next);
+  if (!Number.isFinite(d.getTime())) return '';
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
 function renderBoard() {
   const panel = $('#panel-board');
   if (!panel) return;
@@ -1707,8 +1836,23 @@ function renderBoard() {
         <div class="field-row">
           <input id="decompose-input" data-testid="decompose-input" name="goal" autocomplete="off" enterkeyhint="send" data-enter="decompose"
             placeholder="${h(tr('board.composerPlaceholder'))}" aria-describedby="decompose-error">
-          <button type="submit" class="btn">${h(tr('board.composerSubmit'))}</button>
+          <button type="submit" class="btn btn-primary">${h(tr('board.composerSubmit'))}</button>
         </div>
+        ${(() => {
+          const projects = knownProjects();
+          const chosen = defaultProjectPath();
+          const nextClock = todoWorkerNextClock();
+          return `<div class="composer-meta">
+            <div class="composer-project">
+              <label for="composer-project">${h(tr('board.projectLabel'))}</label>
+              <select id="composer-project" name="project" data-change="composer-project">
+                ${projects.map(p => `<option value="${h(p.path)}" ${chosen === p.path ? 'selected' : ''}>${h(p.name)}</option>`).join('')}
+                <option value="" ${!chosen ? 'selected' : ''}>${h(tr('board.projectNone'))}</option>
+              </select>
+            </div>
+            ${nextClock ? `<p class="composer-hint tnum">${h(tr('board.composerHint', { at: nextClock }))}</p>` : ''}
+          </div>`;
+        })()}
         <p class="field-error" id="decompose-error" hidden></p>
         <div class="presets" role="group" aria-label="${h(tr('board.presetsLabel'))}">
           <p class="presets-label">${h(tr('board.presetsLabel'))}</p>
@@ -1805,9 +1949,13 @@ function kanbanCard(item, colId, inStageView = false) {
   const showChip = feedEntry?.chip && feedEntry.chip !== phaseLabel;
   const serviceLabel = feedEntry?.service || (item.project ? item.project.split(/[\\/]/).pop() : '');
   const turn = turnOf(item);
+  const advId = adviceIdForItem(item);
+  const adv = advId ? adviceById(advId) : null;
+  const qPos = todoWorkerQueuePos(item);
+  const adviceBadge = advId ? `<span class="badge badge-advice">${h(adv ? handleOf(adv.advisorId) : tr('board.adviceBadge'))}</span>` : '';
   const metaHtml = meta
     ? `<span>${h(handleOf(meta.lead))}</span>${KSEP}<span class="mono">${h(meta.model)}</span>${KSEP}<span class="mono">${h(meta.ratio)}</span>`
-    : [serviceLabel ? `<span>${h(serviceLabel)}</span>` : '', turn.kind === 'handoff' ? `<span>${h(tr('board.handoffWait'))}</span>` : ''].filter(Boolean).join(KSEP);
+    : [serviceLabel ? `<span>${h(serviceLabel)}</span>` : '', !act.live && qPos > 0 ? `<span class="tnum">${h(tr('board.queuePos', { n: qPos }))}</span>` : '', turn.kind === 'handoff' ? `<span>${h(tr('board.handoffWait'))}</span>` : ''].filter(Boolean).join(KSEP);
   const topHtml = [
     inStageView
       ? (colId === 'needs' && !blocked ? `<span class="badge badge-accent">${h(tr('board.badgeNeeds'))}</span>` : colId === 'others' ? `<span class="phase-pill phase-others">${h(tr('board.badgeOthers'))}</span>` : '')
@@ -1824,7 +1972,7 @@ function kanbanCard(item, colId, inStageView = false) {
     ${metaHtml ? `<div class="kcard-meta">${metaHtml}</div>` : ''}
     ${meta ? `<progress class="meter" value="${meta.pct}" max="100" aria-label="${h(tr('board.progressAria', { pct: meta.pct }))}"></progress>` : ''}
     <div class="kcard-foot">
-      <span class="kcard-ids">${ti ? ticketAnchorHtml(ti) : `<span class="meta mono">${h(item.id)}</span>`}${originBadgeHtml(feedEntry)}</span>
+      <span class="kcard-ids">${ti ? ticketAnchorHtml(ti) : `<span class="meta mono">${h(item.id)}</span>`}${originBadgeHtml(feedEntry)}${adviceBadge}</span>
       ${colId === 'needs' ? `<button type="button" class="btn btn-quiet" data-action="goto-decision" data-id="${h(item.id)}">${h(tr('board.openDecision'))}</button>` : ''}
     </div>
   </li>`;
@@ -1855,7 +2003,11 @@ function boardRow(item) {
   const blocked = !item.done && (item.status === 'blocked' || feedEntry?.turn === 'blocked');
   const displayTitle = cleanTitle(item, ti);
   const turn = turnOf(item);
-  const statusWord = item.done ? tr('phase.done') : turn.actor === 'others' ? tr('board.col.others') : blocked ? tr('board.badgeBlocked') : act.live ? tr('board.runningLabel') : turn.kind === 'handoff' ? tr('board.handoffWait') : tr('board.statusWait');
+  const advId = adviceIdForItem(item);
+  const adv = advId ? adviceById(advId) : null;
+  const qPos = todoWorkerQueuePos(item);
+  const adviceBadge = advId ? `<span class="badge badge-advice">${h(adv ? handleOf(adv.advisorId) : tr('board.adviceBadge'))}</span>` : '';
+  const statusWord = item.done ? tr('phase.done') : turn.actor === 'others' ? tr('board.col.others') : blocked ? tr('board.badgeBlocked') : act.live ? tr('board.runningLabel') : qPos > 0 ? tr('board.queuePos', { n: qPos }) : turn.kind === 'handoff' ? tr('board.handoffWait') : tr('board.statusWait');
   const tone = blocked ? 'risk' : act.live ? 'live' : '';
   const rowState = blocked ? ' is-blocked' : act.live ? ' is-working' : '';
   return `<li class="row${rowState}${S.board.newIds.has(item.id) ? ' is-new' : ''}">
@@ -1865,7 +2017,7 @@ function boardRow(item) {
         <span class="phase-pill phase-${phase}">${h(phaseLabelOf(phase))}</span>
         ${blocked ? `<span class="phase-pill phase-blocked">${h(tr('board.badgeBlocked'))}</span>` : ''}
         ${phaseRailHtml(phase, true)}
-        ${originBadgeHtml(feedEntry)}
+        ${originBadgeHtml(feedEntry)}${adviceBadge}
         ${act.live
           ? `<span class="live-chip" title="${h(act.text)}"><span class="ph-dot col-working is-pulse" aria-hidden="true"></span><span class="live-chip-text">${h(act.text)}</span></span>`
           : `<span class="row-meta">${meta ? `${h(handleOf(meta.lead))} · ${h(meta.model)} · ${h(meta.ratio)}` : h(feedEntry?.service || (item.project ? item.project.split(/[\\/]/).pop() : tr('board.personal')))}</span>`}
@@ -1885,8 +2037,8 @@ function boardRow(item) {
    reads one brief. #goals, direct questions and the check settings live behind named drawers. */
 const BRIEF_SCHEDULES = ['weekday', 'every4h', 'morning', 'manual'];
 const BRIEF_PRI = { urgent: 0, suggestion: 1, fyi: 2 };
-const BRIEF_SOURCES = ['knowledge', 'tickets', 'projects'];
-const BRIEF_KINDS = ['memory', 'ticket', 'code'];
+const BRIEF_SOURCES = ['knowledge', 'tickets', 'projects', 'factory'];
+const BRIEF_KINDS = ['memory', 'ticket', 'code', 'factory'];
 const BRIEF_POLL_MS = 60000;
 const briefData = () => S.briefs.data;
 const briefAdvices = () => S.briefs.data?.advices || [];
@@ -2103,10 +2255,21 @@ function linkedTodoItem(a) {
   return S.items.find(item => (item.events || []).some(e => String(e?.what || '') === ref)) || (a.todoItemId ? itemById(a.todoItemId) : null);
 }
 
+function linkedTodoStatusLabel(linked) {
+  if (!linked) return '';
+  if (linked.done) return tr('advb.todoDone');
+  if (workingActivityOf(linked).live) return tr('advb.todoRunning');
+  if (needsHuman(linked)) return tr('advb.todoNeeds');
+  const pos = todoWorkerQueuePos(linked);
+  return pos > 0 ? tr('advb.todoQueuedPos', { n: pos }) : tr('advb.todoQueued');
+}
+
 function advRow(a) {
   const cur = a.id === S.briefs.selected;
+  const linked = linkedTodoItem(a);
+  const linkedTag = linked ? linkedTodoStatusLabel(linked) : (adviceInTodo(a) ? tr('advb.addedTag') : '');
   const target = [a.ticketKey, a.project].filter(Boolean).join(' · ');
-  const tail = [target, adviceInTodo(a) ? tr('advb.addedTag') : '', a.fresh ? tr('advb.new') : ''].filter(Boolean).join(' · ');
+  const tail = [target, linkedTag, a.fresh ? tr('advb.new') : ''].filter(Boolean).join(' · ');
   const when = briefDayLabel(a.createdAt, { bare: true });
   return `<li><button type="button" class="adv-row${a.status === 'unread' ? ' is-unread' : ''}" data-action="advb-select" data-id="${h(a.id)}" aria-current="${cur}">
     <span class="adv-row-meta"><span class="dot adv-pri-${briefPri(a)}" aria-hidden="true"></span><b>${h(handleOf(a.advisorId))}</b>${a.category ? `<span>${h(a.category)}</span>` : ''}${when ? `<time class="tnum" datetime="${h(a.createdAt)}">${h(when)}</time>` : ''}${a.status === 'unread' ? `<span class="adv-unread" aria-hidden="true"></span><span class="vh">${h(tr('advb.unread'))}</span>` : ''}</span>
@@ -2160,11 +2323,12 @@ function advActions(a) {
   const st = followState(a.id);
   const snoozed = a.status === 'snoozed';
   const linked = linkedTodoItem(a);
-  const todo = adviceInTodo(a)
-    ? linked
-      ? `<button type="button" class="btn btn-strong" data-action="open-task" data-id="${h(linked.id)}" aria-label="${h(tr('advb.inTodoOpen'))}">${icon('check', 18)}<span>${h(tr('advb.inTodo'))}</span></button>`
-      : `<button type="button" class="btn btn-strong" aria-disabled="true">${icon('check', 18)}<span>${h(tr('advb.inTodo'))}</span></button>`
-    : `<button type="button" class="btn btn-strong" data-action="advb-todo" data-id="${h(a.id)}" ${S.briefs.pending.has(a.id) ? 'aria-disabled="true"' : ''}>${icon('plus', 18)}<span>${h(tr('advb.toTodo'))}</span></button>`;
+  const todo = linked
+    ? needsHuman(linked)
+      ? `<button type="button" class="btn btn-primary" data-action="goto-decision" data-id="${h(linked.id)}">${icon('inbox', 18)}<span>${h(tr('advb.openDecision'))}</span></button>
+         <button type="button" class="btn" data-action="open-task" data-id="${h(linked.id)}" aria-label="${h(tr('advb.inTodoOpen'))}">${icon('check', 18)}<span>${h(linkedTodoStatusLabel(linked))}</span></button>`
+      : `<button type="button" class="btn btn-strong" data-action="open-task" data-id="${h(linked.id)}" aria-label="${h(tr('advb.inTodoOpen'))}">${icon('check', 18)}<span>${h(linkedTodoStatusLabel(linked))}</span></button>`
+    : `<button type="button" class="btn btn-strong" data-action="advb-todo" data-id="${h(a.id)}" ${S.briefs.pending.has(a.id) ? 'aria-disabled="true"' : ''}>${icon('plus', 18)}<span>${h(adviceInTodo(a) ? tr('advb.reAddTodo') : tr('advb.toTodo'))}</span></button>`;
   return `<div class="adv-acts" role="group" aria-label="${h(tr('advb.actsAria'))}">
     ${todo}
     <button type="button" class="btn" data-action="advb-resolve" data-id="${h(a.id)}">${icon('check', 18)}<span>${h(tr('advb.resolve'))}</span></button>
@@ -2217,8 +2381,9 @@ function advReader(a) {
   const model = a.model || MODEL_SHORT[adv?.model] || adv?.model || '';
   const when = briefDayLabel(a.createdAt);
   const target = [a.ticketKey, a.project].filter(Boolean).join(' · ');
+  const linked = linkedTodoItem(a);
   const state = [
-    adviceInTodo(a) ? `<span class="adv-tag adv-tag-live">${h(tr('advb.addedTag'))}</span>` : '',
+    linked ? `<span class="adv-tag adv-tag-live">${h(linkedTodoStatusLabel(linked))}</span>` : (adviceInTodo(a) ? `<span class="adv-tag">${h(tr('advb.addedTag'))}</span>` : ''),
     a.status === 'snoozed' ? `<span class="adv-tag">${h(tr('advb.snooze'))}</span>` : '',
     a.fresh && !adviceInTodo(a) && a.status !== 'snoozed' ? `<span class="adv-tag adv-tag-new">${h(tr('advb.new'))}</span>` : '',
   ].join('');
@@ -2323,8 +2488,10 @@ function renderAdvisors() {
   if (S.briefs.composing && panel.contains(document.activeElement)) { S.briefs.deferred = true; return; }
   const d = briefData();
   const order = adviceOrder();
-  if (!order.includes(S.briefs.selected)) S.briefs.selected = order[0] || '';
-  if (!S.briefs.selected) S.briefs.pane = 'list';
+  if (d) {
+    if (!S.briefs.selected || !adviceById(S.briefs.selected)) S.briefs.selected = order[0] || '';
+    if (!S.briefs.selected) S.briefs.pane = 'list';
+  }
   let body;
   if (!d) {
     body = S.briefs.error
@@ -2436,7 +2603,7 @@ function configBriefs(patch) {
 // One server call adds the task and links it; a second click, another tab or a retry finds the same task.
 async function addAdviceToTodo(id) {
   const a = adviceById(id);
-  if (!a || adviceInTodo(a) || S.briefs.pending.has(id)) return;
+  if (!a || linkedTodoItem(a) || S.briefs.pending.has(id)) return;
   const text = `${a.ticketKey ? `[${a.ticketKey}] ` : ''}${a.headline}`.trim();
   S.briefs.pending.add(id);
   renderAdvisors();
@@ -2652,6 +2819,7 @@ function renderAdvSettings(host) {
             <li>${srcRow('knowledge', tr('advb.src.knowledge'), tr('advb.src.knowledgeDesc'))}</li>
             <li>${srcRow('tickets', tr('advb.src.tickets'), tr('advb.src.ticketsDesc', { n: S.items.filter(i => !i.done).length }))}</li>
             <li>${srcRow('projects', tr('advb.src.projects'), tr('advb.src.projectsDesc', { n: d.projects.length }))}${projects}</li>
+            <li>${srcRow('factory', tr('advb.src.factory'), tr('advb.src.factoryDesc'))}</li>
           </ul></section>
         <section class="adv-st-run" aria-labelledby="advb-st-run"><h3 class="vh" id="advb-st-run">${h(tr('advb.scanRun'))}</h3>
           ${advScanButton('settings', tr('advb.scanRun'))}
@@ -3045,9 +3213,10 @@ function judgePillHtml(feedJudge, liveJudge) {
   const stat = acc?.state === 'measured'
     ? tr('judge.pillRate', { days: acc.windowDays, rate: acc.ratePct })
     : tr('judge.pillDecided', { n: feedJudge.stats.decided });
-  return `<button type="button" class="chip judge-pill" data-testid="judge-pill" data-action="judge-open" aria-label="${h(tr('judge.pillAria'))}">
-    <span class="dot${judgeModeOf(feedJudge, liveJudge) === 'on' ? ' dot-working' : ''}" aria-hidden="true"></span>
-    <span>${h(tr('auto.tab.judge'))} · ${h(tr(`judge.mode.${judgeModeOf(feedJudge, liveJudge)}`))} · ${h(stat)}</span>
+  const alertPart = acc?.outcomeAlert ? ` · ${tr('judge.outcomeAlertShort')}` : '';
+  return `<button type="button" class="chip judge-pill${acc?.outcomeAlert ? ' tone-risk' : ''}" data-testid="judge-pill" data-action="judge-open" aria-label="${h(tr('judge.pillAria'))}">
+    <span class="dot${acc?.outcomeAlert ? ' dot-risk' : judgeModeOf(feedJudge, liveJudge) === 'on' ? ' dot-working' : ''}" aria-hidden="true"></span>
+    <span>${h(tr('auto.tab.judge'))} · ${h(tr(`judge.mode.${judgeModeOf(feedJudge, liveJudge)}`))} · ${h(stat)}${h(alertPart)}</span>
   </button>`;
 }
 
@@ -3295,6 +3464,30 @@ async function setMaxLanes(value) {
 
 const judgeConfExplain = pct => tr('jp.confExplain', { pct });
 
+function factoryFlagsSettingsHtml() {
+  const flags = normalizeFeedFlags(S.feed);
+  if (!flags.length) return '';
+  const live = findLiveJudgeItem(S.items);
+  const rows = flags.map(f => {
+    if (S.flagPending[f.id] && S.flagPending[f.id] === f.value) delete S.flagPending[f.id];
+    const pendingVal = S.flagPending[f.id] || '';
+    const selected = pendingVal || f.value;
+    const pendingOpt = pendingVal ? f.options.find(o => o.id === pendingVal) : null;
+    return `<div class="flag-group" data-testid="flag-group-${h(f.id)}">
+      <h4 class="judge-policy-label" id="set-flag-${h(f.id)}">${h(f.label)}</h4>
+      <div class="seg" role="group" aria-labelledby="set-flag-${h(f.id)}">${f.options.map(opt => `<button type="button" class="seg-btn" data-action="factory-flag-set" data-flag="${h(f.id)}" data-id="${h(opt.id)}" data-testid="flag-${h(f.id)}-${h(opt.id)}" aria-pressed="${selected === opt.id}"${!live || S.flagSending ? ' aria-disabled="true"' : ''}>${h(opt.label)}</button>`).join('')}</div>
+      ${f.description ? `<p class="set-note">${h(f.description)}</p>` : ''}
+      ${pendingVal ? `<p class="meta">${h(tr('flags.pending', { value: pendingOpt?.label || pendingVal }))}</p>` : ''}
+    </div>`;
+  }).join('');
+  return `<section class="set factory-flags" id="set-factory-flags" data-testid="factory-flags-settings" aria-labelledby="set-factory-flags-title">
+    <h3 class="sub-title" id="set-factory-flags-title" tabindex="-1">${h(tr('flags.title'))}</h3>
+    <p class="set-note">${h(tr('flags.intro'))}</p>
+    ${rows}
+    ${live ? '' : `<p class="meta">${h(tr('flags.readOnly'))}</p>`}
+  </section>`;
+}
+
 function judgePolicySettingsHtml() {
   const saved = normalizeJudgePolicy(S.ws.judgePolicy);
   const draft = normalizeJudgePolicy(S.judgeDraft || saved);
@@ -3381,10 +3574,12 @@ function renderJudgePanel(j, liveJudge) {
   const filter = JUDGE_FILTERS.includes(S.judgeFilter) ? S.judgeFilter : 'all';
   const shown = filterJudgeVerdicts(j.recent, filter);
   const modes = liveJudge ? ['on', ...(liveJudge.shadowLabel ? ['shadow'] : []), 'off'] : [];
+  const accAlertBadge = acc?.outcomeAlert ? `<span class="badge tone-risk" data-testid="judge-outcome-alert">${h(tr('judge.outcomeAlert'))}</span>` : '';
+  const accAlertNote = acc?.outcomeAlert ? `<p class="meta tone-risk" data-testid="judge-outcome-alert-note">${h(tr('judge.outcomeAlertNote'))}</p>` : '';
   const accHtml = !acc ? `<p class="meta">${h(tr('judge.accuracyNone'))}</p>`
     : acc.state === 'collecting'
-      ? `<p class="judge-acc"><meter class="meter wide" min="0" max="${acc.minDecided}" value="${Math.min(acc.decided, acc.minDecided)}" aria-label="${h(tr('judge.accuracyCollecting', { n: acc.decided, min: acc.minDecided }))}"></meter><span class="meta">${h(tr('judge.accuracyCollecting', { n: acc.decided, min: acc.minDecided }))}</span></p>`
-      : `<p class="judge-acc"><meter class="meter wide${acc.short ? ' tone-risk' : ''}" min="0" max="100" value="${acc.ratePct}"${acc.thresholdPct !== null ? ` low="${acc.thresholdPct}" optimum="100"` : ''} aria-label="${h(tr('judge.accuracyAria'))}"></meter><span class="mono">${h(tr('judge.accuracyRate', { rate: acc.ratePct, n: acc.decided }))}</span>${acc.short && acc.thresholdPct !== null ? `<span class="tone-risk">${h(tr('judge.accuracyShort', { pct: acc.thresholdPct }))}</span>` : ''}${acc.action ? `<span class="meta mono">${h(acc.action)}</span>` : ''}</p>`;
+      ? `<p class="judge-acc"><meter class="meter wide" min="0" max="${acc.minDecided}" value="${Math.min(acc.decided, acc.minDecided)}" aria-label="${h(tr('judge.accuracyCollecting', { n: acc.decided, min: acc.minDecided }))}"></meter><span class="meta">${h(tr('judge.accuracyCollecting', { n: acc.decided, min: acc.minDecided }))}</span>${accAlertBadge}</p>${accAlertNote}`
+      : `<p class="judge-acc"><meter class="meter wide${acc.short ? ' tone-risk' : ''}" min="0" max="100" value="${acc.ratePct}"${acc.thresholdPct !== null ? ` low="${acc.thresholdPct}" optimum="100"` : ''} aria-label="${h(tr('judge.accuracyAria'))}"></meter><span class="mono">${h(tr('judge.accuracyRate', { rate: acc.ratePct, n: acc.decided }))}</span>${acc.short && acc.thresholdPct !== null ? `<span class="tone-risk">${h(tr('judge.accuracyShort', { pct: acc.thresholdPct }))}</span>` : ''}${accAlertBadge}${acc.action ? `<span class="meta mono">${h(acc.action)}</span>` : ''}</p>${accAlertNote}`;
   return `
     ${judgePolicySummaryHtml()}
     <section class="plate judge-plate" aria-labelledby="judge-how">
@@ -3853,10 +4048,13 @@ function renderAutoSubpanel({ feedJudge = null, disc = null, liveJudge = null } 
           ${pct != null ? `<progress class="meter${pct >= 85 ? ' tone-risk' : pct >= 70 ? ' tone-warn' : ''}" value="${Math.min(100, Math.max(0, Number(pct)))}" max="100"></progress>` : ''}
         </span><span class="status${q.status === 'auth_error' ? ' tone-risk' : ''}">${h(q.status === 'auth_error' ? tr('auto.quotaAuthErr') : tr('auto.quotaOk'))}</span></li>`;
       }).join('')}</ul>` : `<p class="empty-line">${h(tr('auto.quotasEmpty'))}</p>`}
-      <h2 class="sub-title">${h(tr('auto.healthHeader'))}</h2>
+      <div class="sub-head-row">
+        <h2 class="sub-title">${h(tr('auto.healthHeader'))}</h2>
+        ${normalizeFeedFlags(S.feed).length ? `<button type="button" class="btn btn-quiet" data-action="flags-open" data-testid="flags-open-settings">${h(tr('flags.openSettings'))}</button>` : ''}
+      </div>
       ${health.length ? `<div class="health">${health.map(card => `<section class="health-card">
         <h3>${h(card.title)}</h3>
-        <dl>${(card.rows || []).map(r => `<dt>${h(r.label)}</dt><dd class="${r.level === 'bad' ? 'tone-risk' : r.level === 'ok' ? 'tone-live' : ''}">${h(r.value)}</dd>`).join('')}</dl>
+        <dl>${(card.rows || []).map(r => `<dt>${h(r.label)}</dt><dd class="${r.level === 'bad' ? 'tone-risk' : r.level === 'warn' ? 'tone-warn' : r.level === 'ok' ? 'tone-live' : ''}">${h(r.value)}</dd>`).join('')}</dl>
       </section>`).join('')}</div>` : `<p class="empty-line">${h(tr('auto.healthEmpty'))}</p>`}`;
   }
   const runs = sortRunsNewestFirst(S.feed?.runs).slice(0, 40);
@@ -3963,6 +4161,59 @@ function renderTaskDetail(host, id) {
   const confirmingDel = S.board.confirmDelete === item.id;
   if (item.brief || item.sdlc) ensureArtifact(item.id);
   const evImgs = evidenceFor(item);
+  const advId = adviceIdForItem(item);
+  if (advId && !S.briefs.loaded && !S.briefs.loading) void loadBriefs();
+  const originAdvice = advId ? adviceById(advId) : null;
+  const art = S.artifacts.get(item.id)?.data || null;
+  const feedEntry = feedEntryOf(S.feed, [item]);
+  const isPersonalOpen = !item.done && !feedEntry && !item.pin;
+  const qPos = todoWorkerQueuePos(item);
+  const nextClock = todoWorkerNextClock();
+  const canRunWorker = Boolean(findLiveJudgeItem(S.items) && isJobRunnable('todo-worker', normalizeFeedJobs(S.feed)['todo-worker']));
+  const projects = knownProjects();
+  const originHtml = advId ? `<section class="task-origin-card" aria-label="${h(tr('task.fromAdvice'))}">
+    <div class="task-origin-head">
+      <span class="badge badge-advice">${h(originAdvice ? handleOf(originAdvice.advisorId) : tr('board.adviceBadge'))} · ${h(tr('task.fromAdvice'))}</span>
+      ${WINDOW_KIND ? '' : `<button type="button" class="btn btn-quiet" data-action="open-advice" data-id="${h(advId)}">${icon('advisors', 18)}<span>${h(tr('task.openAdvice'))}</span></button>`}
+    </div>
+    ${originAdvice?.headline ? `<p class="task-origin-title">${h(originAdvice.headline)}</p>` : ''}
+  </section>` : '';
+  const factoryCardHtml = isPersonalOpen ? (() => {
+    if (workingActivityOf(item).live) {
+      return `<section class="factory-queue-card"><div class="factory-queue-head"><span class="meta">${h(tr('task.factoryTitle'))}</span><span class="status tone-live">${h(tr('board.runningLabel'))}</span></div><p>${h(tr('task.factoryRunning'))}</p></section>`;
+    }
+    if (!item.project) {
+      return `<section class="factory-queue-card is-warn">
+        <div class="factory-queue-head"><span class="meta">${h(tr('task.factoryTitle'))}</span></div>
+        <p>${h(tr('task.factoryNoProject'))}</p>
+        <div class="factory-queue-acts">
+          <label class="vh" for="task-project-select">${h(tr('task.factoryPickProject'))}</label>
+          <select id="task-project-select" data-change="task-project" data-id="${h(item.id)}">
+            <option value="">${h(tr('task.factoryPickProject'))}</option>
+            ${projects.map(p => `<option value="${h(p.path)}">${h(p.name)}</option>`).join('')}
+          </select>
+        </div>
+      </section>`;
+    }
+    if (item.status === 'workable') {
+      const queueText = qPos > 0 ? tr('task.factoryQueuedPos', { n: qPos }) : tr('task.factoryQueued');
+      return `<section class="factory-queue-card">
+        <div class="factory-queue-head">
+          <span class="meta">${h(tr('task.factoryTitle'))}</span>
+          ${nextClock ? `<span class="meta tnum">${h(tr('task.factoryNextRun', { at: nextClock }))}</span>` : ''}
+        </div>
+        <div class="factory-queue-acts">
+          <span>${h(queueText)}</span>
+          ${canRunWorker ? `<button type="button" class="btn btn-quiet" data-action="job-run" data-id="todo-worker" ${S.jobRuns.has('todo-worker') ? 'aria-disabled="true"' : ''}>${icon('play', 18)}<span>${h(tr('task.factoryRunNow'))}</span></button>` : ''}
+        </div>
+      </section>`;
+    }
+    return '';
+  })() : '';
+  const briefFoldHtml = art?.markdown ? `<details class="fold" data-keep="task-brief" ${S.open.has('task-brief') || (advId && !needsHuman(item)) ? 'open' : ''}>
+    <summary>${icon('eye', 18)}<span>${h(tr('task.briefTitle'))}</span>${icon('down', 18, 'chev')}</summary>
+    <div class="doc task-brief-doc">${renderMarkdown(art.markdown)}</div>
+  </details>` : '';
 
   preserve(host, () => {
     host.innerHTML = `
@@ -3988,11 +4239,14 @@ function renderTaskDetail(host, id) {
       </header>
       <div class="drawer-body">
         ${prototypeWorkerNotice(item)}
+        ${originHtml}
+        ${factoryCardHtml}
         ${needsHuman(item) ? `<div class="callout">
           <p class="callout-kicker">${h(tr('task.needsCallout'))}</p>
           <p class="callout-text">${h(decisionModelFor(item, { art: S.artifacts.get(item.id)?.data || null, goal: goalForItem(item.id), gate: gateOf(item), ticketLabel: ti?.label || '' }).calloutText || item.sdlc?.action || tr('task.needsFallback'))}</p>
           ${WINDOW_KIND ? '' : `<button type="button" class="btn btn-primary" data-action="goto-decision" data-id="${h(item.id)}">${h(tr('task.openInbox'))}</button>`}
         </div>` : ''}
+        ${briefFoldHtml}
 
         ${evidenceGalleryHtml(evImgs, { compact: true, heading: tr('ev.taskTitle') })}
 
@@ -4174,6 +4428,7 @@ function renderSettingsContent(host) {
           </div></section>` : ''}
         ${parallelSettingsHtml()}
         ${judgePolicySettingsHtml()}
+        ${factoryFlagsSettingsHtml()}
         <section class="set" aria-labelledby="set-menu"><h3 class="sub-title" id="set-menu">${h(tr('set.menuOrder'))}</h3>
           <ol class="list">${p.menuOrder.map((id, i, arr) => {
             const hidden = p.menuHidden.includes(id);
@@ -4289,7 +4544,7 @@ async function handleGoalRevise(goalId, feedback) {
 }
 
 /* ───────────── Mutations against Real sdlc-kit Server ───────────── */
-async function submitDecompose(raw, { clearInput = false } = {}) {
+async function submitDecompose(raw, { clearInput = false, project } = {}) {
   const text = String(raw || '').trim();
   const err = $('#decompose-error');
   if (!text) {
@@ -4297,22 +4552,27 @@ async function submitDecompose(raw, { clearInput = false } = {}) {
     $('#decompose-input')?.focus();
     return;
   }
+  const select = $('#composer-project');
+  const chosenProject = project !== undefined ? String(project || '').trim() : (select ? select.value : defaultProjectPath());
   try {
-    const res = await api('/api/items', { method: 'POST', body: { text } });
+    const res = await api('/api/items', { method: 'POST', body: { text, ...(chosenProject ? { project: chosenProject } : {}), top: true } });
     if (clearInput) {
       const input = $('#decompose-input');
       if (input) input.value = '';
       S.carriedDrafts.add = '';
     }
     applyPayload(res);
-    const created = [...S.items].reverse().find(it => !it.done && it.title === text) || S.items[0];
+    S.ws.prefs.defaultProject = chosenProject || '__none__';
+    persistWorkspace(true);
+    const createdId = typeof res?.createdId === 'string' ? res.createdId : '';
+    const created = (createdId && itemById(createdId)) || S.items.find(it => !it.done && it.title === text) || S.items[0];
     if (created) {
-      const plan = decomposeGoal(text, S.ws.advisors);
-      S.ws.plansByItemId[created.id] = plan;
       S.board.newIds.add(created.id);
       setTimeout(() => { S.board.newIds.delete(created.id); if (S.tab === 'board') renderBoard(); }, 2000);
-      persistWorkspace(true);
-      toast(tr('toast.decomposeStarted', { n: plan.subtasks.length, who: handleOf(plan.leadAdvisorId) }));
+      const canRun = Boolean(findLiveJudgeItem(S.items) && isJobRunnable('todo-worker', normalizeFeedJobs(S.feed)['todo-worker']));
+      toast(tr('toast.taskAddedQueue'), canRun
+        ? { label: tr('toast.taskAddedRunNow'), run: () => { const fake = { dataset: { id: 'todo-worker' } }; void ACTIONS['job-run'](fake); } }
+        : { label: tr('toast.taskAddedOpen'), run: () => openDetailLayer('task', created.id) });
     }
     if (clearInput) S.board.composer = false;
     if (S.tab !== 'board') setTab('board'); else renderBoard();
@@ -4329,7 +4589,8 @@ async function sendItemOp(op, item, extra = {}) {
   return out;
 }
 
-async function ensureAsk(itemId) {
+// render: draw the card again once loaded even outside the AI tab (the suggestion box reads the saved conversation).
+async function ensureAsk(itemId, { render = false } = {}) {
   const entry = S.asks.get(itemId) || { loaded: false, loading: false, streaming: false, engines: [], engine: '', messages: [], text: '', step: null, error: '', abort: null };
   if (entry.loading || entry.loaded) return entry;
   entry.loading = true;
@@ -4347,7 +4608,7 @@ async function ensureAsk(itemId) {
   } finally {
     entry.loading = false;
     S.asks.set(itemId, entry);
-    if (S.tab === 'inbox' && S.inbox.id === itemId && S.inbox.mode === 'ask') renderInbox();
+    if (S.tab === 'inbox' && S.inbox.id === itemId && (S.inbox.mode === 'ask' || render)) renderInbox();
   }
   return entry;
 }
@@ -4357,6 +4618,7 @@ async function askAi(item, question) {
   if (entry.streaming) return;
   const engine = entry.engine || entry.engines?.[0]?.id || 'claude';
   entry.messages = [...(entry.messages || []), { role: 'you', text: question }];
+  entry.lastAsked = question;
   entry.streaming = true;
   tellUnsent();
   entry.text = '';
@@ -4684,6 +4946,20 @@ const ACTIONS = {
       toast(tr('toast.approved'));
     } catch (err) { toast(tr('toast.approveFail', { err: err.message })); }
   },
+  'ask-suggestion': el => {
+    const item = itemById(el.dataset.id);
+    if (!item || S.asks.get(item.id)?.streaming) return;
+    void askAi(item, suggestionPrompt(L(), item.choices, item.waiting));
+  },
+  'edit-suggestion': el => {
+    const text = el.dataset.text || '';
+    if (S.inbox.mode !== 'reply') { S.inbox.mode = 'reply'; renderInbox(); }
+    const input = $('#inbox-reply-input');
+    if (!input) return;
+    input.value = text;
+    input.focus({ preventScroll: false });
+    input.setSelectionRange?.(text.length, text.length);
+  },
   'pick-choice': async el => {
     const item = itemById(el.dataset.id);
     if (!item) return;
@@ -4854,6 +5130,17 @@ const ACTIONS = {
   /* Advisors & #목표 Full Auto */
   room: el => { S.chat.room = el.dataset.id; S.chat.dm = null; const r = roomById(el.dataset.id); if (r) r.unread = 0; renderOpenDetail(); },
   dm: el => { S.chat.dm = el.dataset.id; S.chat.advisorId = el.dataset.id; renderOpenDetail(); },
+  'open-advice': el => {
+    const id = el.dataset.id;
+    if (!id) return;
+    closeLayer(activeDetailDialog());
+    S.briefs.selected = id;
+    S.briefs.pane = 'reader';
+    if (!WINDOW_KIND && S.tab !== 'advisors') setTab('advisors');
+    if (!S.briefs.loaded && !S.briefs.loading) void loadBriefs();
+    else renderAdvisors();
+    $('#advb-reader')?.focus({ preventScroll: true });
+  },
   'open-adv-settings': () => { openLayerDialog('drawer', 'adv-settings'); if (!S.briefs.loading) void loadBriefs(); },
   'open-adv-goals': () => {
     if (!WINDOW_KIND && S.tab !== 'advisors') setTab('advisors');
@@ -4989,7 +5276,7 @@ const ACTIONS = {
     const list = mergedThreadMessages(th, advisorChatState(currentThreadKey()));
     const last = [...list].reverse().find(m => m.from === 'me') || list[list.length - 1];
     const body = (last?.text || th.purpose || th.name).replace(/@[\w-]+\s*/g, '').replace(/\s+/g, ' ').trim();
-    submitDecompose(tr('toast.discussPrefix', { room: th.name, body }).replace(/\s+/g, ' ').slice(0, 90));
+    submitDecompose(tr('toast.discussPrefix', { room: th.name, body }).replace(/\s+/g, ' ').slice(0, 90), { project: defaultProjectPath() });
   },
   effort: el => {
     const a = advisorById(S.chat.advisorId);
@@ -5084,6 +5371,33 @@ const ACTIONS = {
   },
   'judge-policy-apply': () => saveJudgePolicy(S.judgeDraft || S.ws.judgePolicy),
   'judge-policy-revert': () => { S.judgeDraft = null; renderSettingsHost(); },
+  'factory-flag-set': async el => {
+    if (el.getAttribute('aria-disabled') === 'true' || S.flagSending) return;
+    const live = findLiveJudgeItem(S.items);
+    if (!live) return;
+    const flagId = el.dataset.flag;
+    const value = el.dataset.id;
+    const flag = normalizeFeedFlags(S.feed).find(f => f.id === flagId);
+    const opt = flag?.options.find(o => o.id === value);
+    if (!flag || !opt) return;
+    const current = S.flagPending[flagId] || flag.value;
+    if (current === value) return;
+    const cmd = formatFactoryFlagCommand(flagId, value);
+    if (!cmd) return;
+    S.flagSending = true;
+    renderSettingsHost();
+    try {
+      await sendItemOp('reply', live.item, { text: cmd });
+      S.flagPending[flagId] = value;
+      toast(tr('toast.flagSent', { label: flag.label, value: opt.label }));
+    } catch (err) {
+      toast(tr('toast.flagSendFail', { label: flag.label, err: err?.message || String(err) }));
+    } finally {
+      S.flagSending = false;
+      renderAutomation();
+      renderSettingsHost();
+    }
+  },
   'judge-policy-quick': el => {
     const key = el.dataset.id;
     if (!JUDGE_POLICY_SWITCHES.includes(key)) return;
@@ -5099,6 +5413,17 @@ const ACTIONS = {
     openLayer(dlg);
     watchHost();
     const head = dlg.querySelector('#set-judge');
+    head?.scrollIntoView({ block: 'start' });
+    head?.focus({ preventScroll: true });
+  },
+  'flags-open': () => {
+    if (WINDOW_KIND === 'settings') { $('#set-factory-flags-title')?.focus(); return; }
+    const dlg = $('#settings');
+    if (!dlg) return;
+    renderSettingsContent(dlg);
+    openLayer(dlg);
+    watchHost();
+    const head = dlg.querySelector('#set-factory-flags-title');
     head?.scrollIntoView({ block: 'start' });
     head?.focus({ preventScroll: true });
   },
@@ -5473,6 +5798,14 @@ document.addEventListener('submit', async e => {
       const text = input?.value?.trim();
       const it = itemById(form.dataset.id);
       if (!text || !it) return;
+      if ((it.status === 'waiting' || it.waiting) && hasReplyPlaceholder(text)
+        && !(S.replyWarn?.itemId === it.id && S.replyWarn?.text === text)) {
+        S.replyWarn = { itemId: it.id, text };
+        renderInbox();
+        $('#inbox-reply-input')?.focus();
+        return;
+      }
+      S.replyWarn = null;
       try {
         await sendItemOp('reply', it, { text });
         S.carriedDrafts.replyById.delete(it.id);
@@ -5591,6 +5924,34 @@ document.addEventListener('input', e => {
 
 document.addEventListener('change', e => {
   const t = e.target;
+  if (t.dataset.change === 'composer-project') {
+    S.ws.prefs.defaultProject = t.value || '__none__';
+    persistWorkspace(true);
+    return;
+  }
+  if (t.dataset.change === 'task-project') {
+    const it = itemById(t.dataset.id);
+    if (it) {
+      const nextProject = t.value || '';
+      const oldTitle = it.title;
+      const oldSlug = it.sdlc?.slug || '';
+      const oldAdvId = adviceIdForItem(it);
+      void sendItemOp('edit', it, { project: nextProject })
+        .then(() => {
+          if (!itemById(S.layer.id)) {
+            const moved = S.items.find(x =>
+              (oldAdvId && adviceIdForItem(x) === oldAdvId)
+              || (oldSlug && x.sdlc?.slug === oldSlug && x.project === nextProject)
+              || (x.title === oldTitle && x.project === nextProject));
+            if (moved) S.layer.id = moved.id;
+          }
+          toast(tr('task.projectSaved'));
+          renderOpenDetail();
+        })
+        .catch(err => toast(err.message));
+    }
+    return;
+  }
   if (t.dataset.change === 'adv-ask-target') {
     const [kind, ...rest] = t.value.split(':');
     const id = rest.join(':');

@@ -10,6 +10,7 @@ import { startWeb } from '../todo/web.mjs';
 import {
   buildDecisionModel, sortRunsNewestFirst, kitStaleInfo, criticalAlerts, findLiveJudgeItem,
   judgeVerdictsForKey, filterJudgeVerdicts, normalizeFeedJudge, normalizeFeedDiscoveries,
+  normalizeFeedFlags, formatFactoryFlagCommand,
   normalizeJudgePolicy, formatJudgePolicyCommand, judgePoliciesMatch,
   taskPriorityInfo, sortTasksByPriority, sortDoneNewestFirst, normalizeFeedJobs, formatRunJobCommand, isJobRunnable,
   humanizeFactoryFixText, cleanDecisionTitle,
@@ -17,6 +18,8 @@ import {
   classifyEvidenceImage, collectEvidenceItems, stripAtAGlanceEvidenceLine, EVIDENCE_MAX,
   assessFeedFreshness, humanizeJobSummary, buildJobObservability, jobMatchesFilter, JOB_FILTERS,
   jobScheduleSpec, slotsForDate, computeNextRun,
+  suggestionPrompt, isSuggestionPrompt, parseSuggestion, latestSuggestion, suggestionValue, promptAsks,
+  hasReplyPlaceholder, analyzeReplyLoop,
 } from '../todo/workspace/decision-view.mjs';
 import {
   LANES_RANGE, DEFAULT_JUDGE_POLICY, JUDGE_CONFIDENCE_RANGE, defaultState, DEFAULT_PREFS, PREF_CHOICES, SCHEDULES, MANUAL_RUNNABLE_JOBS,
@@ -1335,9 +1338,9 @@ test('advisor briefs page keeps task links, saved #goals history, carried follow
   const update = between('async function updateAdvice(', 'function configBriefs(');
   assert.match(update, /if \(out\?\.advice\) upsertAdvice\(out\.advice\);/);
   assert.doesNotMatch(update, /out\.advices/);
-  assert.match(todo, /if \(!a \|\| adviceInTodo\(a\)/);
+  assert.match(todo, /if \(!a \|\| linkedTodoItem\(a\)/);
   assert.match(app, /const adviceInTodo = a => Boolean\(a\?\.todoItemId\) \|\| a\?\.status === 'addedToTodo';/);
-  assert.match(between('function advActions(', 'function advFollowLive('), /const todo = adviceInTodo\(a\)/);
+  assert.match(between('function advActions(', 'function advFollowLive('), /const todo = linked/);
   assert.match(between('function advRow(', 'function advQuietFold('), /adviceInTodo\(a\) \? tr\('advb\.addedTag'\)/);
   assert.doesNotMatch(between('function advRow(', 'function advFirstRun('), /a\.status === 'addedToTodo'/);
 
@@ -2255,4 +2258,176 @@ test('automation schedule renames jargon defaults and migrates saved legacy name
   assert.match(app, /obs\.ratchetTipHead/);
   const css = readFileSync(new URL('../todo/workspace/styles.css', import.meta.url), 'utf8');
   assert.match(css, /\.job-tip\s*\{[\s\S]*?white-space:\s*pre-line/);
+});
+
+test('a reply or choice card with no recommendation offers an AI suggestion; the answer parses into one line', () => {
+  const ask = extra => buildDecisionModel({ item: { id: 'a1', title: '영어 종료일 티켓 등록', status: 'waiting', waiting: 'PROJ 버그 티켓 한 건을 등록해도 될까요?', choices: [], ...extra }, lang: 'ko' });
+  assert.equal(ask({}).needsSuggestion, true);
+  assert.equal(ask({ suggest: '네, 등록해 주세요' }).needsSuggestion, false);
+  assert.equal(ask({ choices: ['등록', '보류'] }).needsSuggestion, true);
+  assert.equal(ask({ choices: ['등록', '보류'], pick: 1 }).needsSuggestion, false);
+  assert.equal(ask({ run: 'open -a Terminal /tmp/x.command' }).needsSuggestion, false);
+  assert.equal(ask({ status: 'blocked' }).needsSuggestion, false);
+  // A brief's AI pick on a reply card is a label with nothing to send: the card still offers the suggestion.
+  const brief = { markdown: '## At a glance\n- **AI pick:** Jira에서 답하기 — factory는 답 없이 진행하지 않음\n' };
+  const withPick = extra => buildDecisionModel({ item: { id: 'a2', title: 'Jira 댓글 답변 필요', status: 'waiting', waiting: 'Jira 댓글에 어떻게 답할까요?', choices: [], ...extra }, art: brief, lang: 'ko' });
+  assert.equal(withPick({}).recommendation.label, 'Jira에서 답하기');
+  assert.equal(withPick({}).needsSuggestion, true);
+  assert.equal(withPick({ suggest: '네, 진행해 주세요' }).needsSuggestion, false);
+  assert.equal(withPick({ choices: ['Jira에서 답하기', '보류'] }).needsSuggestion, false);
+
+  const question = 'PROJ 버그 티켓 한 건을   등록해도 될까요?';
+  const prompt = suggestionPrompt('ko', ['등록', '보류'], question);
+  assert.ok(isSuggestionPrompt(prompt));
+  assert.match(prompt, /^질문: PROJ 버그 티켓 한 건을 등록해도 될까요\?$/m);
+  assert.match(prompt, /권장 답: <그대로 보낼 한 줄, 100자 이내>/);
+  assert.match(prompt, /등록 \| 보류/);
+  assert.ok(isSuggestionPrompt(suggestionPrompt('en')));
+  assert.equal(isSuggestionPrompt('무슨 일인가요'), false);
+
+  assert.deepEqual(parseSuggestion('**권장 답:** "네, 등록해 주세요"\n**이유:** 범위가 확인됐어요.'),
+    { answer: '네, 등록해 주세요', why: '범위가 확인됐어요.', hasBlank: false });
+  assert.equal(parseSuggestion('권장 답: 보안 티켓 키는 [키]입니다\n이유: 사용자만 알아요.').hasBlank, true);
+  assert.equal(parseSuggestion('Reply: Approve\nWhy: tests pass').answer, 'Approve');
+  assert.equal(parseSuggestion('권장 답: OOO 님께 전달해 주세요').hasBlank, true);
+  assert.equal(parseSuggestion('권장 답: 등록 처리(A→S/F)로 맞춰 주세요').hasBlank, false);
+  assert.equal(suggestionValue('**등록**.', ['등록', '보류']), '등록');
+  assert.equal(suggestionValue('등록해 주세요', ['등록', '보류']), '');
+  assert.equal(suggestionValue('네, 진행해 주세요', []), '네, 진행해 주세요');
+  assert.equal(parseSuggestion('그냥 설명만 있어요'), null);
+
+  const messages = [
+    { role: 'you', text: '무슨 일인가요' }, { role: 'ai', text: '설명' },
+    { role: 'you', text: prompt }, { role: 'ai', text: '권장 답: 등록\n이유: 회귀 시나리오가 준비됐어요.' },
+  ];
+  assert.equal(latestSuggestion(messages, question).answer, '등록');
+  assert.equal(latestSuggestion(messages.slice(0, 2), question), null);
+  // A new question on the same card (or another card of the ticket) does not reuse the old suggestion.
+  assert.equal(latestSuggestion(messages, '수정할 저장소는 어디인가요?'), null);
+  const loose = latestSuggestion([...messages.slice(0, 3), { role: 'ai', text: '정하기 어려워요.' }], question);
+  assert.equal(loose.unparsed, true);
+  assert.equal(loose.text, '정하기 어려워요.');
+
+  const app = readFileSync(new URL('../todo/workspace/app.js', import.meta.url), 'utf8');
+  assert.match(app, /dm\.needsSuggestion \? renderSuggestionBox\(item\)/);
+  assert.match(app, /'ask-suggestion': el =>/);
+  assert.match(app, /latestSuggestion\(msgs, item\.waiting\)/);
+  assert.match(app, /const oneClick = Boolean\(value\) && !found\.hasBlank && !alreadySent;/);
+  assert.match(app, /promptAsks\(entry\.lastAsked, item\.waiting\)/);
+  assert.equal(promptAsks(prompt, question), true);
+  assert.equal(promptAsks(prompt, '다른 질문'), false);
+  assert.match(app, /suggestionPrompt\(L\(\), item\.choices, item\.waiting\)/);
+});
+
+test('judge outcomeAlert, feed system flags, and health warn tone are normalized and wired', () => {
+  const jAlert = normalizeFeedJudge({ judge: { mode: 'on', accuracy: { decided: 3, agree: 3, minDecided: 10, outcomeAlert: true } } });
+  assert.equal(jAlert.accuracy.outcomeAlert, true);
+  const jOk = normalizeFeedJudge({ judge: { mode: 'on', accuracy: { decided: 3, agree: 3, minDecided: 10 } } });
+  assert.equal(jOk.accuracy.outcomeAlert, false);
+
+  assert.deepEqual(normalizeFeedFlags(null), []);
+  const flags = normalizeFeedFlags({
+    system: {
+      flags: [
+        {
+          id: 'auto-triage',
+          label: 'Comment triage',
+          value: 'enforce',
+          description: 'Skip informational noise automatically.',
+          options: [{ id: 'shadow', label: 'Shadow' }, { id: 'enforce', label: 'Enforce' }],
+        },
+        { id: '../bad', label: 'Bad', value: 'on', options: [{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }] },
+        { id: 'single-opt', label: 'One', value: 'on', options: [{ id: 'on', label: 'On' }] },
+      ],
+    },
+  });
+  assert.equal(flags.length, 1);
+  assert.equal(flags[0].id, 'auto-triage');
+  assert.equal(flags[0].value, 'enforce');
+  assert.deepEqual(flags[0].options.map(o => o.id), ['shadow', 'enforce']);
+  assert.equal(formatFactoryFlagCommand('auto-triage', 'enforce'), 'flag auto-triage=enforce');
+  assert.equal(formatFactoryFlagCommand('../bad', 'on'), '');
+  assert.equal(formatFactoryFlagCommand('auto-triage', 'on; rm -rf'), '');
+
+  const app = readFileSync(new URL('../todo/workspace/app.js', import.meta.url), 'utf8');
+  assert.match(app, /data-testid="judge-outcome-alert"/);
+  assert.match(app, /function factoryFlagsSettingsHtml\(\)/);
+  assert.match(app, /'factory-flag-set': async el =>/);
+  assert.match(app, /r\.level === 'warn' \? 'tone-warn'/);
+  const css = readFileSync(new URL('../todo/workspace/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /--warn:\s*light-dark\(/);
+});
+
+test('placeholder/meta-instruction reply guard, repeat-reply loop detector, and flags shortcut', () => {
+  assert.equal(hasReplyPlaceholder('[실제 이슈 키]'), true);
+  assert.equal(hasReplyPlaceholder('기존 제한 티켓을 사용합니다. 이 문장을 해당 화면에서 복사한 실제 이슈 키로 바꿔 주세요.'), true);
+  assert.equal(hasReplyPlaceholder('실제 이슈 키만 답변에 붙여 주세요.'), true);
+  assert.equal(hasReplyPlaceholder('Replace this sentence with the actual ticket key.'), true);
+  assert.equal(hasReplyPlaceholder('진행해 주세요'), false);
+  assert.equal(hasReplyPlaceholder('Approve'), false);
+
+  assert.equal(
+    parseSuggestion('권장 답: 이 문장을 실제 이슈 키로 바꿔 주세요.\n이유: 사람만 알아요.').hasBlank,
+    true,
+  );
+
+  const stuckSame = analyzeReplyLoop({
+    status: 'waiting',
+    waiting: 'Confirm ticket creation?',
+    events: [
+      { who: 'human', what: 'reply — Approve ticket creation.' },
+      { who: 'agent', what: 'read replies' },
+      { who: 'agent', what: 'Recorded reply as note; still awaiting chat approval.' },
+      { who: 'human', what: 'reply —   approve ticket creation. ' },
+      { who: 'agent', what: 'read replies' },
+      { who: 'agent', what: 'Needs explicit approval in chat before filing.' },
+    ],
+  });
+  assert.equal(stuckSame.stuck, true);
+  assert.equal(stuckSame.sameReplyCount, 2);
+  assert.equal(stuckSame.latestAgentNote, 'Needs explicit approval in chat before filing.');
+
+  const stuckMany = analyzeReplyLoop({
+    status: 'waiting',
+    waiting: 'Need key',
+    events: [
+      { who: 'human', what: 'reply — first' },
+      { who: 'human', what: 'reply — second' },
+      { who: 'human', what: 'reply — third' },
+      { who: 'agent', what: 'Still missing the actual key.' },
+    ],
+  });
+  assert.equal(stuckMany.stuck, true);
+  assert.equal(stuckMany.totalReplies, 3);
+
+  const resetCycle = analyzeReplyLoop({
+    status: 'waiting',
+    waiting: 'Next step?',
+    events: [
+      { who: 'human', what: 'reply — Approve' },
+      { who: 'human', what: 'reply — Approve' },
+      { who: 'agent', what: 'resumed — unblocked' },
+      { who: 'human', what: 'reply — Approve' },
+    ],
+  });
+  assert.equal(resetCycle.stuck, false);
+  assert.equal(resetCycle.sameReplyCount, 1);
+
+  const doneItem = analyzeReplyLoop({
+    done: true,
+    status: 'done',
+    events: [
+      { who: 'human', what: 'reply — Approve' },
+      { who: 'human', what: 'reply — Approve' },
+    ],
+  });
+  assert.equal(doneItem.stuck, false);
+
+  const app = readFileSync(new URL('../todo/workspace/app.js', import.meta.url), 'utf8');
+  assert.match(app, /data-testid="reply-loop-warn"/);
+  assert.match(app, /data-testid="suggestion-already-sent"/);
+  assert.match(app, /data-testid="reply-placeholder-warn"/);
+  assert.match(app, /'flags-open': \(\) =>/);
+  const css = readFileSync(new URL('../todo/workspace/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /\.loop-warn\s*\{/);
 });

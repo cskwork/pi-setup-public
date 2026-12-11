@@ -712,6 +712,14 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
     ? (en ? `Send "${suggestText}"` : `'${suggestText}' 보내기`)
     : '';
 
+  // A reply or choice card that nobody suggested an answer for. The person reads a question and an empty field and
+  // cannot tell what to send, so the card offers one click to have the AI read it and propose a reply.
+  // On a reply card the brief's AI pick is only a label ("Jira에서 답하기", "닫기") with nothing to send, so it must
+  // not hide the button; on a choice card an AI pick names an option, which is already a one-click answer.
+  const sendableRecommendation = Boolean(recommendation) && kind !== 'reply';
+  const needsSuggestion = (kind === 'reply' || kind === 'choice') && !gate && !sendableRecommendation && !suggestText
+    && explicitPickIdx < 0 && !manualMessage && !item?.done && item?.status !== 'blocked';
+
   // Card layout variant: env-action cards stay action-first and fold background context below.
   const isEnvCard = waitInfo.envWait || (kind === 'command' && isTerminalCommand);
   const cardVariant = isEnvCard
@@ -786,8 +794,129 @@ export function buildDecisionModel({ item, art = null, goal = null, gate = '', t
     suggestText,
     suggestButtonLabel,
     actionButtonLabel,
+    needsSuggestion,
+    replyLoop: analyzeReplyLoop(item),
     rawWaiting: String(item?.waiting || '').trim(),
   };
+}
+
+// The question the card's [Get an AI suggestion] button asks. Its first line marks the exchange in the saved
+// conversation, so the suggestion is found again after a reload.
+const SUGGEST_HEAD = {
+  ko: '이 카드에 제가 보낼 답을 하나 권해 주세요.',
+  en: 'Suggest the one reply I should send on this card.',
+};
+// The question a suggestion answers. A card asks new questions over time and its AI conversation is kept (and
+// shared by cards of one ticket), so a suggestion counts only for the question it was asked about.
+const QUESTION_TAG = { ko: '질문: ', en: 'Question: ' };
+const questionLine = text => String(text || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+export function suggestionPrompt(lang = 'ko', choices = [], question = '') {
+  const en = lang === 'en';
+  const options = (Array.isArray(choices) ? choices : []).map(c => String(c).trim()).filter(Boolean);
+  const lines = en
+    ? [SUGGEST_HEAD.en, `${QUESTION_TAG.en}${questionLine(question)}`, 'Read the card and its documents, then answer in exactly these two lines:',
+      'Reply: <the one line to send as is, under 100 characters>', 'Why: <one or two short sentences, no file names or line numbers>']
+    : [SUGGEST_HEAD.ko, `${QUESTION_TAG.ko}${questionLine(question)}`, '카드와 문서를 읽고 아래 두 줄 형식으로만 답해 주세요.',
+      '권장 답: <그대로 보낼 한 줄, 100자 이내>', '이유: <짧은 한두 문장, 파일 이름·줄 번호 없이>'];
+  if (options.length) lines.push(en ? `The reply must be exactly one of: ${options.join(' | ')}` : `권장 답은 다음 중 하나와 똑같이 적어 주세요: ${options.join(' | ')}`);
+  lines.push(en ? 'If a value only I know is needed (a name, link or key), say so in Why and write it in the reply as [what is needed], in square brackets. Never put an instruction like "replace this sentence with X" on the Reply line.'
+    : '저만 아는 값(이름·링크·키)이 필요하면 이유에 그렇게 적고, 권장 답에는 그 자리를 [필요한 값]처럼 대괄호로 남겨 주세요. "이 문장을 … 바꿔 주세요" 같은 안내 문장을 권장 답에 쓰지 마세요.');
+  return lines.join('\n');
+}
+export const isSuggestionPrompt = text => Object.values(SUGGEST_HEAD).some(head => String(text || '').startsWith(head));
+export const promptAsks = (text, question) => Object.values(QUESTION_TAG).some(tag => String(text || '').split('\n')[1] === `${tag}${questionLine(question)}`);
+
+const BLANK_TOKEN_RX = /\[[^\]]{1,40}\]|<[^>]{1,40}>|\{[^}]{1,40}\}|_{3,}|O{3,}|○{2,}|X{3,}/;
+const INSTRUCTION_REPLY_RX = /(?:이\s*문장을|이\s*답변란에|답변에)\s*[^\n]{0,60}(?:바꿔|붙여|넣어|채워|입력해|적어)\s*주세요|(?:실제\s*(?:이슈\s*키|티켓\s*키|링크|주소|값|번호|URL|이름)|링크나\s*키)[^\n]{0,40}(?:바꿔|붙여|입력해|채워|적어|공유)|\b(?:replace\s+this\s+(?:sentence|text|line|placeholder)|paste\s+the\s+actual|insert\s+(?:your|the)\s+actual|fill\s+in\s+(?:your|the)\s+actual)\b/i;
+
+/** True when a reply still contains fill-in blanks ([value], <url>) or meta-instructions telling a human to edit it. */
+export function hasReplyPlaceholder(text) {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  return BLANK_TOKEN_RX.test(s) || INSTRUCTION_REPLY_RX.test(s);
+}
+
+const LOOP_RESET_RX = /^(?:done|resumed|waiting cleared)\b/i;
+const MECHANICAL_NOTE_RX = /^(?:read replies|choices\b|phase\b|waiting\s*—|suggest\s*—|brief\b|pinned\b|unpinned\b|retitled\b|added\b|edited\b)/i;
+const normReplyText = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+/** Detect a waiting card where repeated human replies have not resolved the block, and surface the latest agent note. */
+export function analyzeReplyLoop(item) {
+  const events = Array.isArray(item?.events) ? item.events : [];
+  let startIdx = 0;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (LOOP_RESET_RX.test(String(events[i]?.what || '').trim())) {
+      startIdx = i + 1;
+      break;
+    }
+  }
+  const cycle = events.slice(startIdx);
+  const replies = [];
+  let lastReplyIdx = -1;
+  for (let i = 0; i < cycle.length; i += 1) {
+    const ev = cycle[i];
+    const what = String(ev?.what || '').trim();
+    if (ev?.who === 'human' && what.startsWith('reply — ')) {
+      const text = what.slice('reply — '.length).trim();
+      if (text) {
+        replies.push(text);
+        lastReplyIdx = i;
+      }
+    }
+  }
+  const lastReply = replies.length ? replies[replies.length - 1] : '';
+  const lastNorm = normReplyText(lastReply);
+  const sameReplyCount = lastNorm ? replies.filter(r => normReplyText(r) === lastNorm).length : 0;
+  let latestAgentNote = '';
+  if (lastReplyIdx >= 0) {
+    for (let i = cycle.length - 1; i > lastReplyIdx; i -= 1) {
+      const ev = cycle[i];
+      if (!['agent', 'sdlc', 'factory'].includes(String(ev?.who || '').toLowerCase())) continue;
+      const what = String(ev?.what || '').trim();
+      if (!what || MECHANICAL_NOTE_RX.test(what)) continue;
+      latestAgentNote = what.replace(/\s+/g, ' ').slice(0, 220);
+      break;
+    }
+  }
+  const isWaiting = Boolean(!item?.done && (item?.status === 'waiting' || String(item?.waiting || '').trim()));
+  const stuck = Boolean(isWaiting && (sameReplyCount >= 2 || (replies.length >= 3 && Boolean(latestAgentNote))));
+  return { lastReply, sameReplyCount, totalReplies: replies.length, latestAgentNote, stuck };
+}
+
+const unquote = s => s.trim().replace(/^\*\*|\*\*$/g, '').replace(/^(["'`“‘])(.*)\1$/, '$2').replace(/^[“"](.*)[”"]$/, '$1').trim();
+/** The reply and reason from an AI answer to suggestionPrompt; null when the answer has no reply line. */
+export function parseSuggestion(text) {
+  const body = String(text || '');
+  const reply = body.match(/^[\s>*-]*(?:\*\*)?(?:권장\s*답|Reply)(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*(.+)$/im);
+  if (!reply) return null;
+  const answer = unquote(reply[1]).slice(0, 300);
+  if (!answer) return null;
+  const why = body.match(/^[\s>*-]*(?:\*\*)?(?:이유|Why)(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*(.+)$/im);
+  // A blank or meta-instruction left for the person must not be sent with one click.
+  const hasBlank = hasReplyPlaceholder(answer);
+  return { answer, why: why ? unquote(why[1]) : '', hasBlank };
+}
+/** The newest suggestion for this question in a card's saved AI conversation: the AI message right after a
+ * suggestion prompt that carries the same question. An answer without a reply line comes back as
+ * { unparsed: true, text } so the person still sees what the AI said. */
+export function latestSuggestion(messages, question = '') {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i > 0; i -= 1) {
+    const asked = list[i - 1], said = list[i];
+    if ((asked?.role === 'you' || asked?.role === 'user') && isSuggestionPrompt(asked.text) && promptAsks(asked.text, question)
+      && said?.role !== 'you' && said?.role !== 'user') {
+      return parseSuggestion(said?.text) || { answer: '', why: '', hasBlank: false, unparsed: true, text: String(said?.text || '').trim().slice(0, 600) };
+    }
+  }
+  return null;
+}
+/** The option a suggested reply picks on a choice card, by its own value; '' when it matches none. Without choices,
+ * the reply itself. The factory matches option values verbatim, so a near miss is not sent with one click. */
+export function suggestionValue(answer, choices = []) {
+  const options = Array.isArray(choices) ? choices.filter(Boolean) : [];
+  if (!options.length) return String(answer || '');
+  const norm = s => String(s || '').replace(/\*\*/g, '').replace(/[.。!！]+$/, '').trim().toLowerCase();
+  return options.find(option => norm(option) === norm(answer)) || '';
 }
 
 /** Sort feed run records newest-first (handles chronological oldest-first feeds safely). */
@@ -974,6 +1103,7 @@ export function normalizeFeedJudge(feed) {
       at: str(a.at, 64), windowDays: count(a.windowDays) || 28, minDecided, threshold, decided,
       agree: count(a.agree), rate, ratePct: pct(rate), thresholdPct: pct(threshold),
       short: a.short === true || (rate !== null && threshold !== null && decided >= minDecided && rate < threshold),
+      outcomeAlert: a.outcomeAlert === true,
       action: str(a.action, 120),
       state: decided < minDecided || rate === null ? 'collecting' : 'measured',
     };
@@ -985,6 +1115,55 @@ export function normalizeFeedJudge(feed) {
     rulesSummary: (Array.isArray(j.rulesSummary) ? j.rulesSummary : []).map(r => str(r, 400)).filter(Boolean).slice(0, 12),
     accuracy, stats, recent,
   };
+}
+
+const FLAG_ID_RX = /^[a-z][a-z0-9-]{0,31}$/i;
+const FLAG_OPT_RX = /^[a-z0-9_-]{1,32}$/i;
+
+/** Defensive view of `feed.system.flags`; empty array when the feed advertises no runtime switches. */
+export function normalizeFeedFlags(feed) {
+  const raw = feed?.system?.flags;
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seenFlags = new Set();
+  for (const item of raw) {
+    if (out.length >= 12 || !isObj(item)) continue;
+    const id = str(item.id, 32);
+    if (!FLAG_ID_RX.test(id)) continue;
+    const key = id.toLowerCase();
+    if (seenFlags.has(key)) continue;
+    const opts = [];
+    const seenOpts = new Set();
+    for (const opt of Array.isArray(item.options) ? item.options : []) {
+      if (opts.length >= 8 || !isObj(opt)) continue;
+      const optId = str(opt.id, 32);
+      if (!FLAG_OPT_RX.test(optId)) continue;
+      const optKey = optId.toLowerCase();
+      if (seenOpts.has(optKey)) continue;
+      seenOpts.add(optKey);
+      opts.push({ id: optId, label: str(opt.label, 60) || optId });
+    }
+    if (opts.length < 2) continue;
+    seenFlags.add(key);
+    const rawValue = str(item.value, 32);
+    const matched = opts.find(o => o.id.toLowerCase() === rawValue.toLowerCase());
+    out.push({
+      id,
+      label: str(item.label, 80) || id,
+      value: matched ? matched.id : '',
+      description: str(item.description, 240),
+      options: opts,
+    });
+  }
+  return out;
+}
+
+/** Single-line `flag <id>=<value>` reply sent to the pinned control card; empty string when invalid. */
+export function formatFactoryFlagCommand(id, value) {
+  const k = str(id, 32);
+  const v = str(value, 32);
+  if (!FLAG_ID_RX.test(k) || !FLAG_OPT_RX.test(v)) return '';
+  return `flag ${k}=${v}`;
 }
 
 /** Judge verdicts recorded for one ticket key, newest first. */
