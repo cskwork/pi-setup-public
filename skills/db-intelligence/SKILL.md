@@ -1,6 +1,6 @@
 ---
 name: db-intelligence
-description: "Unified database intelligence for PostgreSQL, MySQL, SQLite, and MongoDB in one skill: detect the engine, connect credential-safe, extract schema, build an entity-relationship graph, and run read-first queries. Use BEFORE coding to establish domain language, domain data shapes, and real data evidence (specify/explore stage); use during hardening/QA for read-only data verification of selects, updates, and deletions. Triggers: database, DB, schema, domain data, data shapes, ER diagram, PostgreSQL, MySQL, SQLite, MongoDB, mongosh, psql, sqlite3, 'check the data', 'what does the table look like', 'verify in DB'."
+description: "Read-first database inspection for PostgreSQL, MySQL, SQLite, and MongoDB: detect engine, connect safely, extract schema/ER graph, and verify data before coding or during QA (DB, schema, psql, sqlite3, mongosh)."
 license: MIT
 metadata:
   author: cskwork
