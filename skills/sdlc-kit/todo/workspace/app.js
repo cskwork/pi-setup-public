@@ -4,7 +4,7 @@
 // and the Tauri desktop bridge (window.todoApp). Strict CSP: zero inline styles or scripts.
 import {
   MENU_IDS, PINNED_MENUS, MENU_ICON, ADVISORS, COMMON_SKILLS, SCHEDULES,
-  MODELS, MODEL_SHORT, PROVIDERS, EFFORTS,
+  MODELS, MODEL_SHORT, currentModel, PROVIDERS, EFFORTS,
   DEFAULT_PREFS, PREF_CHOICES, THEME_SCHEMES, GOAL_ROOM_ID, ROOMS, DECOMPOSE_PRESETS,
   GOAL_TRACK, AUTO_STAGES, stageById, defaultState,
   requestPrototypeRevision, approvePrototypeAndLaunch, prototypePlan,
@@ -41,7 +41,7 @@ const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;
 const h = value => String(value ?? '').replace(/[&<>"']/g, ch => ESC[ch]);
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const uid = (() => { let n = 0; return p => `${p}-${Date.now().toString(36)}-${++n}`; })();
-const modelTag = (model, effort) => `${MODEL_SHORT[model] || model || 'Opus 5.5'} ${effort || 'medium'}`;
+const modelTag = (model, effort) => `${MODEL_SHORT[model] || model || 'Opus 5.6'} ${effort || 'medium'}`;
 const isHttp = url => typeof url === 'string' && /^https?:\/\//i.test(url.trim());
 const timeShort = (date = new Date()) => `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 const SUB_TONE = { working: 'live', blocked: 'risk', paused: 'warn' };
@@ -275,6 +275,7 @@ function mergeWorkspace(saved) {
 
   const cleanAdvisors = (Array.isArray(saved.advisors) && saved.advisors.length ? saved.advisors : base.advisors).map(a => ({
     ...a,
+    model: currentModel(a?.model),
     commonSkillOverrides: a?.commonSkillOverrides && typeof a.commonSkillOverrides === 'object'
       ? Object.fromEntries(Object.entries(a.commonSkillOverrides).map(([k, v]) => [k, Boolean(v)]))
       : {},
@@ -4856,14 +4857,14 @@ function prototypeRevisionOf(item) {
   return item?.sdlc?.slug?.match(/^prototype-([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/)?.[1] || '';
 }
 
-const workerFailurePrefix = 'Sol prototype worker failed — ';
+// Notes saved by earlier versions start with the worker's model name, so any one leading word is accepted.
+const WORKER_NOTE = /^(?:\S+ )?prototype worker (?:failed — ([^]*)|restarted)$/i;
 
 function prototypeWorkerNotice(item) {
   if (item.done || !prototypeRevisionOf(item)) return '';
   const status = S.prototypeStatus.get(item.id);
-  const event = item.events?.findLast(entry => entry.who === 'agent' &&
-    (entry.what.startsWith(workerFailurePrefix) || entry.what === 'Sol prototype worker restarted'));
-  const eventError = event?.what.startsWith(workerFailurePrefix) ? event.what.slice(workerFailurePrefix.length) : '';
+  const event = item.events?.findLast(entry => entry.who === 'agent' && WORKER_NOTE.test(entry.what));
+  const eventError = event?.what.match(WORKER_NOTE)[1] || '';
   const detail = status?.version === item.version && status.error !== undefined ? status.error : eventError;
   const canResume = status?.version === item.version && status.canResume;
   if (!detail && !canResume) return '';

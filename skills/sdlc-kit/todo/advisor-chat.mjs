@@ -26,7 +26,7 @@ const THREAD_RE = /^(room|dm):([a-z0-9_-]{1,48})$/;
 const EXTRA_DENY = ['**/todo-advisor-chat/**'];
 const ENGINE_LABELS = { claude: 'Claude', codex: 'Codex' };
 const DEFAULT_ENGINES = [
-  { id: 'claude', model: 'claude-opus-5-5', effort: 'medium', tier: '' },
+  { id: 'claude', model: 'claude-opus-5-6', effort: 'medium', tier: '' },
   { id: 'codex', model: 'gpt-6.3-astra', effort: 'high', tier: '' },
 ];
 const CLAUDE_TOOLS = new Set(['Read', 'Grep', 'Glob', 'EndConversation']);
@@ -113,7 +113,7 @@ export function pickEngineForAdvisor(advisor, engines, overrideId = '') {
     chosen = engines.find(e => e.id === overrideId);
   } else {
     const modelName = String(advisor?.model || '');
-    if (/gpt|codex|sol|astra|openai/i.test(modelName)) chosen = engines.find(e => e.id === 'codex') || null;
+    if (/gpt|codex|astra|openai/i.test(modelName)) chosen = engines.find(e => e.id === 'codex') || null;
     else if (/claude|opus|sonnet|anthropic/i.test(modelName)) chosen = engines.find(e => e.id === 'claude') || null;
     chosen ||= engines.find(e => e.id === 'claude') || engines[0];
   }
